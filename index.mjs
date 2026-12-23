@@ -1068,6 +1068,35 @@ function publicOfRequested(providerId, asked) {
   return publicIdOf(id);
 }
 
+/**
+ * 宿主给回退用的模型表（可能是改名前的旧缓存：键与 id 仍是 raw id）归一成公开 id：
+ * 键 = 公开 id、id = 公开 id、api.id = raw id、显示名含公开 id。
+ */
+function normalizeModelTable(providerId, given) {
+  const out = {};
+  const table = autoclawModels(providerId);
+  for (const [key, row] of Object.entries(given ?? {})) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    const raw = row.apiId ?? row.api?.id ?? row.id ?? key;
+    const publicId = publicIdOf(raw);
+    const known = table[publicId];
+    const name = displayNameFor({ name: row.name ?? known?.name ?? publicId }, publicId, known);
+    const prevApi = row.api && typeof row.api === "object" ? row.api : {};
+    out[publicId] = {
+      ...row,
+      id: publicId,
+      name,
+      api: {
+        ...prevApi,
+        id: raw,
+        url: prevApi.url ?? known?.api?.url ?? hostOf(providerId),
+        npm: prevApi.npm ?? known?.api?.npm ?? SDK_NPM,
+      },
+    };
+  }
+  return out;
+}
+
 function slugOfModel(name) {
   return String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
@@ -3524,9 +3553,12 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
         // Read live; on any failure (no sign-in, network, a 401 or a list the
         // official client would reject too) the static table stands. A 401 here
         // is never a sign-out: chat, usage and refresh judge the sign-in.
-        if (auth?.type !== "oauth" || !auth.access) return provider.models;
+        // The host-given table can be a pre-rename cache (raw keys): normalize
+        // it to public ids before handing it back as the fallback.
+        const fallback = () => normalizeModelTable(providerId, provider?.models);
+        if (auth?.type !== "oauth" || !auth.access) return fallback();
         const live = await catalogModels(providerId, auth.access, provider.models, signal);
-        return live ?? provider.models;
+        return live ?? fallback();
       },
     },
   });
@@ -4105,7 +4137,7 @@ export const _internal = {
   signInHolds, refusalWords, walletRoutes, fetchWallets, walletsError,
   makePluginForTest: makeAutoclawPlugin,
   catalogModels, catalogEntry, catalogHeaders, catalogUrl, gatedOut, autoclawModels,
-  PUBLIC_ID_BY_RAW, publicIdOf, rawOfRequested, publicOfRequested, displayNameFor, nameCovers,
+  PUBLIC_ID_BY_RAW, publicIdOf, rawOfRequested, publicOfRequested, displayNameFor, nameCovers, normalizeModelTable,
   catalogQuotaFacts, catalogFactsOf, noticeResetSeconds, beijingClock,
   modelQuotaRead, modelQuotaNote, modelQuotaBlocked, modelQuotaWindows, modelQuotaHoldMs, modelQuotaHoldUntil,
   clearModelQuota: () => { modelQuotaMemo.clear(); catalogFacts.clear(); },

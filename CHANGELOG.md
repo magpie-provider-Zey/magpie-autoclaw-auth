@@ -6,11 +6,12 @@
 
 - 公开 id：`zai_auto` → `glm-auto`、`zai_auto-fast` → `glm-auto-fast`、`zaicoding_glm-5.3` → `glm-5.3`、`zai_glm-5.4` → `glm-5.4`、`zai_glm-5.3-flash` → `glm-5.3-flash`；显示名 `GLM Auto`、`GLM Auto Fast`、`GLM-5.3`、`GLM-5.4`、`GLM-5.3-Flash`。没指纹不改版本号，只去厂商前缀。
 - 映射分离：`PUBLIC_ID_BY_RAW` / `publicIdOf` / `rawOfRequested` / `publicOfRequested` / `displayNameFor`（`index.mjs`）；内置表与实时目录行都以公开 id 为键，`api.id` 留上游 raw id；请求可发公开 id、旧 raw 别名或 `api.id`，loader 转发前把 `body.model` 映射回 raw，2xx JSON/SSE 回显归一到请求的公开 id。
+- provider.models 回退归一：宿主给的旧 raw 键缓存表（改名前的 `autoclaw` 缓存）经 `normalizeModelTable` 变成公开 id 键、`api.id` 留 raw、显示名含公开 id；实测海外号被封目录读不到时，回退表不再退回旧 id。
 - 实时目录：条目 id 去 `zai_` / `zaicoding_` 前缀作公开 id；目录事实（`autoclaw-usage.json` 的 `catalog`）按公开 id 记账并记 `raw` 供别名查找；按模型额度账本统一用公开 id 作键。`displayNameFor` 在目录名缺公开 id 字母数字串时附加 `(公开 id)`。
 - 检查加严：`scripts/check.mjs` 增「公开 id 纯 slug 无厂商前缀」「`api.id` 是 raw 且与公开 id 不同」「显示名含公开 id 字母数字」「映射往返」「目录行公开键 / raw api.id / 去前缀」断言；测试同步更新并加旧 raw 别名回显用例。
 - 文档：README / README.en 模型表、docs/protocol.md、AGENTS.md 同步。
 
-验证：`node --test` 49/49；`node scripts/check.mjs` CHECK_OK；`node scripts/doctor.mjs` ok。
+验证：`node --test` 50/50；`node scripts/check.mjs` CHECK_OK；`node scripts/doctor.mjs` ok。
 
 未验证：改名后的 3426 实机显示与 `--live` 探测（部署重载后另跑）。
 

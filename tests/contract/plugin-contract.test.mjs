@@ -201,6 +201,33 @@ test("provider 钩子 models() 在未登录时返回静态表", async (t) => {
   assert.ok(out && Object.keys(out).length >= 5)
 })
 
+test("provider.models 回退表归一：旧 raw 键缓存也输出公开 id 与 raw api.id", async (t) => {
+  freshState(t)
+  const p = await AutoclawAuthPlugin({ client: dummyClient }, {})
+  const alnum = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "")
+  // 宿主改名前的旧缓存：键和 id 都是 raw，name 不含公开 id
+  const stale = {
+    zai_auto: { id: "zai_auto", name: "Auto", limit: { context: 1_000_000, output: 131072 }, api: { id: "zai_auto", url: "https://autoglm-api.autoglm.ai", npm: "@ai-sdk/openai-compatible" } },
+    "zai_glm-5.4": { id: "zai_glm-5.4", name: "GLM-5.4", api: { id: "zai_glm-5.4" } },
+    "zai_glm-5.3-flashx-legal": { id: "zai_glm-5.3-flashx-legal", name: "GLM-5.3-FlashX-Legal" },
+  }
+  const out = await p.provider.models({ id: "autoclaw", models: stale }, { auth: {} })
+  assert.deepEqual(Object.keys(out).sort(), ["glm-5.3-flashx-legal", "glm-5.4", "glm-auto"])
+  for (const [id, m] of Object.entries(out)) {
+    assert.ok(!/^(zai|zaicoding)_/.test(id), `${id} 公开 id 去前缀`)
+    assert.equal(m.id, id)
+    assert.ok(/^(zai|zaicoding)_/.test(String(m.api?.id ?? "")), `${id} api.id 留 raw`)
+    assert.ok(alnum(m.name).includes(alnum(id)), `${id} 显示名 ${m.name} 含公开 id`)
+  }
+  assert.equal(out["glm-auto"].api.id, "zai_auto")
+  assert.equal(out["glm-5.4"].api.id, "zai_glm-5.4")
+  assert.equal(out["glm-5.4"].api.url, "https://autoglm-api.autoglm.ai")
+  assert.equal(out["glm-5.3-flashx-legal"].name, "GLM-5.3-FlashX-Legal")
+  // 目录事实里记下的别名也能把公开 id 映射回 raw
+  assert.equal(I.rawOfRequested("autoclaw", "glm-5.4"), "zai_glm-5.4")
+  assert.equal(I.publicOfRequested("autoclaw", "zai_glm-5.4"), "glm-5.4")
+})
+
 async function abortOAuth(out) {
   const http = await import("node:http")
   const u = new URL(out.localUrl ?? out.url)
