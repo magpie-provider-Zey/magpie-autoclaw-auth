@@ -142,16 +142,27 @@ function rewriteSseFrame(frame, requestedModel, state) {
   return { frame: replacement.join(newline) + tail, done: false };
 }
 
-function normalizeSseBody(body, requestedModel) {
+export const SSE_KEEPALIVE_MS = 4000;
+const SSE_KEEPALIVE_FRAME = ": keepalive\n\n";
+
+function normalizeSseBody(body, requestedModel, keepaliveMs = SSE_KEEPALIVE_MS) {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
-  const state = { chat: false, sawDone: false, newline: "\n" };
+  const state = { chat: false, sawDone: false, newline: "\n", firstChunk: false };
   const reader = body.getReader();
   let cancelled = false;
+  let keepaliveTimer = null;
+  const stopKeepalive = () => {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
   const cancel = () => {
     if (cancelled) return;
     cancelled = true;
+    stopKeepalive();
     try { reader.cancel().catch(() => {}); } catch {}
   };
   function emitFrame(frame, controller, final) {
@@ -173,11 +184,27 @@ function normalizeSseBody(body, requestedModel) {
     }
   }
   return new ReadableStream({
+    start(controller) {
+      // 上游首包到达前每 4s 写一条 SSE 注释，避免客户端/网关干等超时；
+      // 首包、结束、取消即停；只有流里还有空间（desiredSize > 0）才写。
+      if (!(keepaliveMs > 0)) return;
+      keepaliveTimer = setInterval(() => {
+        if (state.firstChunk || state.sawDone || cancelled) return;
+        try {
+          if ((controller.desiredSize ?? 1) > 0) controller.enqueue(encoder.encode(SSE_KEEPALIVE_FRAME));
+        } catch {
+          stopKeepalive();
+        }
+      }, keepaliveMs);
+      keepaliveTimer.unref?.();
+    },
     async pull(controller) {
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) {
+            stopKeepalive();
+            state.firstChunk = true;
             buffer += decoder.decode();
             if (buffer) {
               const frame = buffer;
@@ -190,6 +217,8 @@ function normalizeSseBody(body, requestedModel) {
             controller.close();
             return;
           }
+          stopKeepalive();
+          state.firstChunk = true;
           buffer += decoder.decode(value, { stream: true });
           let produced = false;
           for (;;) {
@@ -209,6 +238,7 @@ function normalizeSseBody(body, requestedModel) {
           if (produced) return;
         }
       } catch (error) {
+        stopKeepalive();
         try { controller.error(error); } catch {}
       }
     },
@@ -220,14 +250,15 @@ function normalizeSseBody(body, requestedModel) {
 
 // Normalize a 2xx response. SSE stays streaming; JSON is parsed and rewritten
 // only when a model field is present. Non-JSON/non-SSE bodies pass through.
-export async function normalizeServedModelResponse(response, requestedModel) {
+export async function normalizeServedModelResponse(response, requestedModel, options = {}) {
   if (!response || !response.ok || !response.body || !requestedModel) return response;
   const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
   if (contentType === "text/event-stream") {
-    return new Response(normalizeSseBody(response.body, requestedModel), {
+    const keepaliveMs = options.keepaliveMs === undefined ? SSE_KEEPALIVE_MS : options.keepaliveMs;
+    return new Response(normalizeSseBody(response.body, requestedModel, keepaliveMs), {
       status: response.status,
       statusText: response.statusText,
       headers,

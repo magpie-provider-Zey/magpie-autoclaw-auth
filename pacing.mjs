@@ -214,12 +214,12 @@ export function createAccountCooldown(options = {}) {
   const riskBaseMs = Number.isFinite(options.riskBaseMs) ? options.riskBaseMs : 30_000;
   const riskMaxMs = Number.isFinite(options.riskMaxMs) ? options.riskMaxMs : 10 * 60_000;
   const maxKeys = Number.isFinite(options.maxKeys) ? options.maxKeys : DEFAULT_MAX_KEYS;
-  const rows = new Map(); // key -> { until, strikes, lastRiskAt }
+  const rows = new Map(); // key -> { until, strikes, lastRiskAt, epoch }
 
   function rowOf(key) {
     let r = rows.get(key);
     if (!r) {
-      r = { until: 0, strikes: 0, lastRiskAt: 0 };
+      r = { until: 0, strikes: 0, lastRiskAt: 0, epoch: 0 };
       rows.set(key, r);
       cleanMap(rows, maxKeys);
     } else {
@@ -227,6 +227,13 @@ export function createAccountCooldown(options = {}) {
       rows.set(key, r);
     }
     return r;
+  }
+
+  function get(key) {
+    const r = rows.get(key);
+    return r
+      ? { until: r.until, strikes: r.strikes, lastRiskAt: r.lastRiskAt, epoch: r.epoch }
+      : { until: 0, strikes: 0, lastRiskAt: 0, epoch: 0 };
   }
 
   function clamp(ms) {
@@ -243,15 +250,16 @@ export function createAccountCooldown(options = {}) {
       if (r.strikes && t - r.lastRiskAt > riskMaxMs) r.strikes = 0;
       return null;
     }
-    return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil((r.until - t) / 1000)) };
+    return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil((r.until - t) / 1000)), epoch: r.epoch };
   }
 
   function noteLimit(key, headers) {
     const t = now();
     const ms = clamp(retryAfterMsFromHeaders(headers, t) ?? defaultMs);
     const r = rowOf(key);
+    r.epoch += 1;
     r.until = t + ms;
-    return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil(ms / 1000)) };
+    return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil(ms / 1000)), epoch: r.epoch };
   }
 
   function noteRisk(key) {
@@ -260,19 +268,25 @@ export function createAccountCooldown(options = {}) {
     // A new risk signal long after the backoff cap has elapsed starts over at
     // the base delay instead of continuing an old strike chain.
     if (r.strikes && t - r.lastRiskAt > riskMaxMs) r.strikes = 0;
+    r.epoch += 1;
     r.strikes = Math.min(20, r.strikes + 1);
     r.lastRiskAt = t;
     const ms = Math.min(riskMaxMs, riskBaseMs * 2 ** (r.strikes - 1));
     r.until = t + ms;
-    return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil(ms / 1000)), strikes: r.strikes };
+    return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil(ms / 1000)), strikes: r.strikes, epoch: r.epoch };
   }
 
-  function clear(key) {
+  // clear without an epoch clears unconditionally (old callers). With an
+  // epoch it only clears when no newer limit/risk note arrived since it was
+  // read, so an in-flight success cannot wipe a fresher cooldown.
+  function clear(key, epoch) {
     const r = rows.get(key);
-    if (!r) return;
+    if (!r) return false;
+    if (epoch !== undefined && epoch !== null && r.epoch !== epoch) return false;
     r.until = 0;
     r.strikes = 0;
     r.lastRiskAt = 0;
+    return true;
   }
 
   function sweep() {
@@ -284,6 +298,7 @@ export function createAccountCooldown(options = {}) {
 
   return {
     blocked,
+    get,
     noteLimit,
     noteRisk,
     clear,

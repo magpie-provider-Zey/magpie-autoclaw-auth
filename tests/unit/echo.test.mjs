@@ -130,3 +130,35 @@ test("非 chat 流结束不补 [DONE]", async () => {
   const text = await readAll(await normalizeServedModelResponse(res, "pub"))
   assert.ok(!text.includes("[DONE]"))
 })
+
+test("SSE 首字前等待时发 : keepalive 注释，首字后停止；非流式不动", async () => {
+  const encoder = new TextEncoder()
+  let push
+  const origGetReader = Response.prototype
+  const slow = new ReadableStream({
+    start(controller) { push = controller },
+  })
+  const res = new Response(slow, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+  const out = await normalizeServedModelResponse(res, "pub", { keepaliveMs: 25 })
+  const reader = out.body.getReader()
+  const decoder = new TextDecoder()
+  const first = await reader.read()
+  const firstText = decoder.decode(first.value)
+  assert.ok(firstText.includes(": keepalive"), firstText)
+  push.enqueue(encoder.encode('data: {"id":"1","object":"chat.completion.chunk","model":"up","choices":[{"delta":{"content":"a"}}]}\n\n'))
+  push.enqueue(encoder.encode("data: [DONE]\n\n"))
+  push.close()
+  let rest = ""
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    rest += decoder.decode(value, { stream: true })
+  }
+  assert.ok(rest.includes('"content":"a"'))
+  assert.ok(rest.includes("data: [DONE]"))
+  assert.ok(!rest.includes(": keepalive"), "首字后不再写 keepalive")
+  // 非流式响应不受 keepalive 影响
+  const json = new Response(JSON.stringify({ model: "up", choices: [] }), { status: 200, headers: { "Content-Type": "application/json" } })
+  const outJson = await normalizeServedModelResponse(json, "pub", { keepaliveMs: 10 })
+  assert.equal((await outJson.json()).model, "pub")
+})

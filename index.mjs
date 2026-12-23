@@ -24,7 +24,7 @@ import { dirname } from "node:path";
 import { Buffer } from "node:buffer";
 import * as http from "node:http";
 import { normalizeServedModelResponse } from "./echo.mjs";
-import { createAccountCooldown, createPacingGate } from "./pacing.mjs";
+import { createAccountCooldown, createPacingGate, retryAfterMsFromHeaders } from "./pacing.mjs";
 import { redactText } from "./redact.mjs";
 import { mintGuideCaptcha, humanDragSteps, findBrowser } from "./captcha-auto.mjs";
 
@@ -62,9 +62,58 @@ function cooldownResponse(accountKey) {
 
 function noteUpstreamFailure(accountKey, res) {
   if (!accountKey || !res) return;
+  // 810001 高峰限流已重试后转成的 429 不是账号冷却信号：不把账号停掉。
+  if (res.peakLimited) return;
   // Only upstream 429 starts a limit cooldown. Other failures (400/406/5xx)
   // are not risk signals: a plain 500 must never park the account.
   if (res.status === 429) accountCooldown.noteLimit(accountKey, res.headers);
+}
+
+// 810001：瞬时高峰限流（200/4xx 信封）。按 Retry-After 短退避（封顶 2s）重试一次，
+// 仍失败回 429 保留上游文案；不记账号冷却（不是这个号的问题）。
+const PEAK_CODE = "810001";
+const PEAK_RETRY_CAP_MS = 2000;
+const PEAK_RETRY_FALLBACK_MS = 500;
+
+/** 响应是 810001 高峰限流信封时给出上游文案，否则 null。SSE 不读正文。 */
+async function peakLimitedSaid(res) {
+  if (!res) return null;
+  const ct = String(res.headers?.get?.("content-type") ?? "").toLowerCase();
+  if (ct.includes("text/event-stream")) return null;
+  const text = await res.clone().text().catch(() => "");
+  if (!text) return null;
+  let d;
+  try { d = JSON.parse(text); } catch { return null; }
+  const { code, message } = said(d);
+  if (String(code) !== PEAK_CODE) return null;
+  return { message: message || "当前为访问高峰，模型服务繁忙，请稍后再试" };
+}
+
+function peakLimitedResponse(peak, waitMs) {
+  const retryAfter = String(Math.max(1, Math.ceil(waitMs / 1000)));
+  const out = new Response(JSON.stringify({
+    error: { message: `AutoClaw: ${peak.message}`, type: "rate_limit_error", code: Number(PEAK_CODE) },
+  }), {
+    status: 429,
+    headers: { "Content-Type": "application/json", "Retry-After": retryAfter },
+  });
+  out.peakLimited = true;
+  return out;
+}
+
+/** 发一次；810001 时短退避再发一次；仍 810001 转成 429，最多重试一次。 */
+async function fetchWithPeakRetry(doFetch) {
+  let res = await doFetch();
+  let peak = await peakLimitedSaid(res);
+  if (!peak) return res;
+  try { res.body?.cancel?.(); } catch {}
+  const waitMs = Math.min(PEAK_RETRY_CAP_MS, Math.max(0, retryAfterMsFromHeaders(res.headers) ?? PEAK_RETRY_FALLBACK_MS));
+  if (waitMs > 0) await sleep(waitMs);
+  res = await doFetch();
+  peak = await peakLimitedSaid(res);
+  if (!peak) return res;
+  try { res.body?.cancel?.(); } catch {}
+  return peakLimitedResponse(peak, waitMs);
 }
 
 /** 403 ban (accountRefusal) is a risk signal for this account; a banned account is held by the ban record instead. */
@@ -415,14 +464,23 @@ async function quotaRefusal(res, ctx) {
   // 是被拒的那个。Flash 自己的官方模板写的就是「GLM5.3 免费额度已用完…」
   // （index.test.mjs 的 SPENT fixture 正是这句），照文案记账会把从没被问过的
   // GLM-5.3 一起挡掉，而那条窗口是 100%，一次成功清不掉它。
+  let row = null;
   if (ctx?.accountKey && ctx?.model) {
-    modelQuotaNote(ctx.accountKey, ctx.model, "exhausted", message, "upstream", undefined, ctx.providerId);
+    row = modelQuotaNote(ctx.accountKey, ctx.model, "exhausted", message, "upstream", undefined, ctx.providerId);
   }
+  // Retry-After：官方给了重置时刻就报到那时（封顶 6h），没有就按首档复核间隔。
+  const now = Date.now();
+  const stated = Date.parse(row?.resetAt ?? "");
+  const waitMs = Number.isFinite(stated) && stated > now
+    ? Math.min(MODEL_QUOTA_HOLD_MAX_MS, stated - now)
+    : MODEL_QUOTA_HOLD_MS;
+  const retryAfterSeconds = Math.max(1, Math.ceil(waitMs / 1000));
   return new Response(JSON.stringify({ error: { message: `AutoClaw: ${message || "quota exhausted"}`, type: "rate_limit_error", code } }), {
     status: 429,
-    headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" },
+    headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept", "Retry-After": String(retryAfterSeconds) },
   });
 }
+// quotaRefusal 的 Retry-After：有重置时刻报到那时（封顶 6h），没有用首档 900 秒。
 
 // A 403 can be the account itself: a banned AutoClaw account answers
 // HTTP 403 {"code":410004,"message":"The account has been banned"} on every
@@ -2876,6 +2934,23 @@ function accountDisplayName(profile, fallback) {
 // 刷新（refresh token 轮换；host 必须与账号来源匹配）
 // ---------------------------------------------------------------------------
 
+// 登录/刷新链路上游常见业务码 → 可执行中文提示（社区 0.2.40 补丁同款）：
+// 631002 缺少风控验证、631001 需走 z.ai 登录入口、630014 出口 IP 临时限流。
+const LOGIN_CODE_HINTS = {
+  631001: "该账号需走 z.ai 登录入口（网页登录请选 z.ai 账号）",
+  631002: "缺少风控验证，请完成安全验证后重试",
+  630014: "当前出口 IP 临时限流，请稍后再试或更换网络出口",
+};
+function loginCodeHint(code) {
+  return LOGIN_CODE_HINTS[String(code)] ?? "";
+}
+function loginCodeText(code, msg) {
+  const detail = String(msg ?? "").trim();
+  const hint = loginCodeHint(code);
+  if (!hint) return detail || `code ${code}`;
+  return detail ? `${hint}（上游原话：${redactText(detail)}）` : hint;
+}
+
 async function refreshTokens(refreshToken, preferredHosts, ctx = {}) {
   // Known ban: answer locally with the kept sign-in, never spend the refresh token on it.
   if (ctx?.accountKey) {
@@ -2914,8 +2989,12 @@ async function refreshTokens(refreshToken, preferredHosts, ctx = {}) {
     // a banned account is refused, not signed out: the sign-in is kept
     if (result.banned) throw bannedError(noteBan(ctx, result.banned) ?? { said: result.banned });
     const dead = result.status === 401 || result.status === 403
+      || String(result.code) === "401001"
       || /invalid[_ ]?grant|revoked|expired|登录已失效|token 失效/i.test(String(result.msg ?? ""));
-    const err = new Error(`AutoClaw token refresh failed (HTTP ${result.status}): ${result.msg ?? `code ${result.code}`}`);
+    const hint = loginCodeHint(result.code);
+    const err = new Error(hint
+      ? `AutoClaw token refresh failed (HTTP ${result.status}, code ${result.code}): ${loginCodeText(result.code, result.msg)}`
+      : `AutoClaw token refresh failed (HTTP ${result.status}): ${result.msg ?? `code ${result.code}`}`);
     if (dead) err.signIn = "expired";
     throw err;
   }
@@ -2956,6 +3035,22 @@ function refreshShared(refreshToken, hosts, ctx = {}) {
   if (ctx?.accountKey) {
     const held = bannedBlocked(ctx.accountKey);
     if (held) throw bannedError(held);
+  }
+  // 跨进程锁（magpie 的 client.auth.lock）：锁内重读存储，另一进程已轮换的新 RT 直接采用，
+  // 不再花一次一次性 RT；锁存在但拿不到（fn 未执行）则抛错不续期。锁内拿到的新令牌在
+  // 释放锁之前交给 afterRenew 写回（调用方需要锁内落盘时用），防第二个进程读旧 RT 再花一次。
+  if (!ctx?.underLock && ctx?.client && typeof ctx.client?.auth?.lock === "function") {
+    const id = ctx.lockId ?? ctx.providerId;
+    return Promise.resolve(underRenewLock(ctx.client, id, async (held) => {
+      const adopted = adoptHeldRenewal(held, refreshToken, ctx.uid);
+      if (adopted) {
+        rememberRotated(refreshToken, adopted);
+        return adopted;
+      }
+      const fresh = await refreshShared(refreshToken, hosts, { ...ctx, underLock: true });
+      if (typeof ctx.afterRenew === "function") await ctx.afterRenew(fresh, refreshToken, held);
+      return fresh;
+    }));
   }
   const memo = rotatedMemo.get(refreshToken);
   if (memo) {
@@ -3048,6 +3143,18 @@ function keepUnsaved(spent, id, body) {
 
 const hasUnsaved = (id) => [...unsavedRenewals.values()].some((k) => k.id === id);
 
+/** 写回失败的续期提示（人读、无令牌）；该账号没有未写回续期时为 ""。 */
+const UNSAVED_RENEWAL_NOTE = "续期成功但还没写进存储，请重新登录或检查存储权限";
+function unsavedNote(id, auth) {
+  const uid = auth?.uid != null ? String(auth.uid) : "";
+  for (const kept of unsavedRenewals.values()) {
+    if (kept.id !== id) continue;
+    const keptUid = kept.body?.uid != null ? String(kept.body.uid) : "";
+    if (!uid || !keptUid || uid === keptUid) return UNSAVED_RENEWAL_NOTE;
+  }
+  return "";
+}
+
 /**
  * stored（刚从存储读到的记录）仍是写回失败那次花掉的 RT：把那次的新令牌
  * 再写一次。返回此后该用的记录：写成了是新的，否则 stored。
@@ -3059,6 +3166,50 @@ async function saveUnsaved(client, id, stored) {
   if (!(await saveRenewal(client, id, kept.body))) return stored;
   unsavedRenewals.delete(spent);
   return kept.body;
+}
+
+/**
+ * 持有 magpie 的续期锁（client.auth.lock）运行 fn(held)：held 是此刻存储里的
+ * 登录记录（另一进程刚轮换的新 RT 可以直接采用，不再花一次）。
+ * - 没有 lock 的宿主走旧路（fn(undefined, false)）。
+ * - 旧宿主给的是永不回调 fn 的占位实现：fn 没跑过就按无锁旧路走。
+ * - 锁存在但 fn 之前抛错（存储读不出/拿不到锁）：向上抛，不带锁续期，防一次性 RT 双花。
+ */
+async function underRenewLock(client, id, fn) {
+  const take = client?.auth?.lock;
+  if (typeof take !== "function") return fn(undefined, false);
+  let ran = false;
+  let out;
+  try {
+    await take.call(client.auth, { path: { id } }, async (held) => {
+      ran = true;
+      out = await fn(held, true);
+    });
+  } catch (e) {
+    if (ran) throw e;
+    const why = redactText(String(e?.message ?? e));
+    throw Object.assign(new Error(`AutoClaw: 拿不到续期锁（${why}），本次不续期以免重复使用 refresh token`), { lockFailed: true });
+  }
+  return ran ? out : fn(undefined, false);
+}
+
+/**
+ * held 是锁内重读到的登录记录：若它已被另一进程轮换（RT 与 spent 不同、同一账号），
+ * 直接产出它的令牌，不再打上游。否则 undefined。
+ */
+function adoptHeldRenewal(held, spentToken, uid) {
+  if (!held || held.type !== "oauth") return undefined;
+  const rt = bareToken(held.refresh ?? "");
+  const at = bareToken(held.access ?? "");
+  if (!rt || !at) return undefined;
+  if (rt === bareToken(spentToken)) return undefined;
+  if (uid && held.uid && String(held.uid) !== String(uid)) return undefined;
+  const exp = Number(held.expires);
+  const jwt = jwtExpiresAtMs(at);
+  const expires = Number.isFinite(exp) && exp > 0
+    ? exp
+    : jwt !== undefined ? jwt - OAUTH_EXPIRY_SKEW_MS : Date.now() + FALLBACK_EXPIRES_IN_S * 1000 - OAUTH_EXPIRY_SKEW_MS;
+  return { access: at, refresh: rt, expires };
 }
 
 // ---------------------------------------------------------------------------
@@ -3224,7 +3375,8 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
         const accountKey = signinAccountKey(providerId, auth);
         const held = bannedBlocked(accountKey);
         if (held) throw bannedError(held);
-        const t = await refreshShared(spent, [homeHost], { accountKey, providerId });
+        const unsavedNoteText = unsavedNote(providerId, auth);
+        const t = await refreshShared(spent, [homeHost], { accountKey, providerId, client, lockId: providerId, uid: auth.uid });
         bannedClear(accountKey);
         // 写回失败的续期已由内存兜底交给宿主，宿主会保存它：不必再在下次使用时写
         unsavedRenewals.delete(bareToken(auth.refresh));
@@ -3243,6 +3395,8 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             t.email = name;
           }
         }
+        // 上一次续期写回失败留下的提示：挂到这次刷新结果上（人读、脱敏、无令牌）。
+        if (unsavedNoteText) t.message = unsavedNoteText;
         return t;
       },
 
@@ -3266,6 +3420,8 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             // 已知停用：本地 403 kept；冷却期内本地 429。两者都不发上游
             const cold = cooldownResponse(accountKey);
             if (cold) return cold;
+            // 在途旧成功只清它读到时的那一版冷却：期间新风控/限流记下的更高 epoch 不被旧成功误清
+            const cooldownEpoch = accountCooldown.get(accountKey).epoch;
             const release = await pacingGate.acquire(accountKey, init?.signal);
             try {
             if (providerId !== "autoclaw-cn") {
@@ -3311,12 +3467,12 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               const served = async (res, body) => {
                 const out = await explained(res, body, providerId, options);
                 if (!out.ok) return out;
-                accountCooldown.clear(accountKey);
+                accountCooldown.clear(accountKey, cooldownEpoch);
                 bannedClear(accountKey);
                 return normalizeServedModelResponse(out, echoModel);
               };
 
-              const res1 = await tryFetch(hosts[0]);
+              const res1 = await fetchWithPeakRetry(() => tryFetch(hosts[0]));
               if (res1.status !== 401 && res1.status !== 403) {
                 if (res1.ok) modelQuotaNote(accountKey, routeModel, "ok", undefined, undefined, undefined, providerId);
                 else noteUpstreamFailure(accountKey, res1);
@@ -3328,7 +3484,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               const fingerprint1 = await fingerprintRefusal(res1);
               // the account's home host's words: the other host may only be refusing a token it never issued
               const said1 = await res1.text().catch(() => "");
-              const res2 = await tryFetch(hosts[1]);
+              const res2 = await fetchWithPeakRetry(() => tryFetch(hosts[1]));
               const spent2 = await refusedNotSignIn(res2, ctx);
               if (spent2) { noteRefusalCooldown(accountKey, spent2); return spent2; }
               const fingerprint2 = await fingerprintRefusal(res2);
@@ -3388,18 +3544,18 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             const echoModel = publicOfRequested(providerId, askedModel);
             const headers = managedHeaders(accessToken, routeModel);
             const sentBody = JSON.stringify(payload);
-            const res = await fetch(MANAGED_HOST + CN_CHAT_PATH, {
+            const res = await fetchWithPeakRetry(() => fetch(MANAGED_HOST + CN_CHAT_PATH, {
               ...init,
               method: "POST",
               headers,
               body: sentBody,
-            });
+            }));
             if (res.status !== 401 && res.status !== 403) {
               if (res.ok) modelQuotaNote(accountKey, routeModel, "ok", undefined, undefined, undefined, providerId);
               else noteUpstreamFailure(accountKey, res);
               const out = await explained(res, sentBody, providerId, options);
               if (!out.ok) return out;
-              accountCooldown.clear(accountKey);
+              accountCooldown.clear(accountKey, cooldownEpoch);
               bannedClear(accountKey);
               return normalizeServedModelResponse(out, echoModel);
             }
@@ -3423,6 +3579,8 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
       async usage(getAuth, provider) {
         const auth = await saveUnsaved(client, providerId, await getAuth());
         if (auth?.type !== "oauth" || !auth.access) return { error: "未登录", windows: [] };
+        // saveUnsaved 重试后仍没写成时，这个账号还有未写回的续期：在返回的卡片上提示。
+        const unsavedNow = unsavedNote(providerId, auth);
         const hosts = providerId === "autoclaw-cn" ? [CN_HOST, GLOBAL_HOST] : [GLOBAL_HOST, CN_HOST];
         const token = bareToken(auth.access);
         const cfg = signinConfig(options);
@@ -3549,6 +3707,8 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           // provider.models 是宿主给的当前模型清单：新模型（只在官方目录里、
           // 静态表没有）也要有自己的额度行，否则它的用尽状态无处表达。
           windows.push(...modelQuotaWindows(providerId, auth, Date.now(), Object.keys(provider?.models ?? {})));
+          // 续期写回失败（saveUnsaved 也没写成）：用量卡片上挂一行提示，写回恢复后这行消失。
+          if (unsavedNow) windows.push({ name: "续期", used: 0, aside: true, display: unsavedNow });
           return {
             balance: `${fmtPoints(total)} 积分${parts.length ? `（${parts.join(" · ")}）` : ""}`,
             windows,
@@ -3587,6 +3747,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
 
         const refusedAccess = token;
         const spentAll = [];
+        let savedInLock = false;
         const renewOnce = async () => {
           const spent = bareToken(auth.refresh);
           if (!spent) throw Object.assign(new Error("AutoClaw: 没有可用的 refresh token"), { signIn: "expired" });
@@ -3595,7 +3756,23 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           // 旧 RT 已作废，还拿着它的调用方直接拿兜底令牌。
           let fresh;
           try {
-            fresh = await refreshShared(spent, [homeHost], { accountKey: signinAccountKey(providerId, auth), providerId });
+            fresh = await refreshShared(spent, [homeHost], {
+              accountKey: signinAccountKey(providerId, auth),
+              providerId,
+              client,
+              lockId: providerId,
+              uid: auth.uid,
+              // 锁内写回：锁释放前把新令牌落盘，别的进程拿到锁时读到的是新 RT，
+              // 不会拿着旧 RT 再花一次（refreshShared 释放锁后再写会留这个口子）。
+              afterRenew: async (t, spentToken, held) => {
+                if (typeof client?.auth?.set !== "function") return;
+                // 存储里已不是这次花掉的 RT（被换了号或已被写回）：不覆盖。
+                if (!held || held.type !== "oauth" || bareToken(held.refresh ?? "") !== spentToken) return;
+                const body = { ...held, access: t.access, refresh: t.refresh, expires: t.expires };
+                if ((await saveRenewal(client, providerId, body)) === false) keepUnsaved(spentToken, providerId, body);
+                savedInLock = true;
+              },
+            });
           } catch (e) {
             if (e?.signIn !== "expired" || spentAll.length > 3) throw e;
             // RT 被判作废：可能是另一个 magpie 进程刚花掉它，正在写回新令牌。
@@ -3610,7 +3787,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             }
             return renewOnce();
           }
-          if (client?.auth?.set) {
+          if (!savedInLock && client?.auth?.set) {
             try {
               // CAS：签到期间用户可能重新登录/登出。只有记录仍是当时那份（存在、
               // 同为 oauth、同一个 RT）才写回；已登出或已换成别的记录时绝不覆盖，
@@ -3815,7 +3992,7 @@ const phoneSmsMethod = {
       base: CN_HOST,
     });
     if (send.code !== 0) {
-      throw new Error(`发送验证码失败: ${send.msg ?? `code ${send.code}`}`);
+      throw new Error(`发送验证码失败: ${loginCodeText(send.code, send.msg)}`);
     }
     return {
       url: "",
@@ -3828,7 +4005,7 @@ const phoneSmsMethod = {
           base: CN_HOST,
         });
         if (res.code !== 0 || !res.data?.access_token) {
-          return { type: "failed", error: `登录失败: ${res.msg ?? `code ${res.code}`}` };
+          return { type: "failed", error: `登录失败: ${loginCodeText(res.code, res.msg)}` };
         }
         const t = tokenFields(res.data);
         // GUI 显示名：拉 user-profile 取昵称/手机号（登录响应的 user_name 常为空 → 显示「已登录」）
@@ -3957,7 +4134,7 @@ async function startLocalOAuth(vendor, openFn, minter) {
       method: "POST", body: JSON.stringify(bodyObj), base: GLOBAL_HOST,
     });
     if (r.code !== 0 || !r.data) {
-      return { error: `获取授权页失败: ${r.msg ?? `code ${r.code}`}`, code: r.code };
+      return { error: `获取授权页失败: ${loginCodeText(r.code, r.msg)}`, code: r.code };
     }
     const authorizeUrl = String(r.data.oauth_url ?? r.data.url ?? r.data.login_url ?? r.data.auth_url ?? r.data.verify_url ?? "");
     if (!authorizeUrl) return { error: "上游未返回授权页地址" };
@@ -4019,11 +4196,17 @@ async function startLocalOAuth(vendor, openFn, minter) {
     if (url.pathname === "/captcha" && req.method === "POST") {
       readBody().then((j) => {
         // 阿里 SDK 把回执作为 captchaVerifyCallback 首参本身（JSON 字符串），
-        // 兜底 captchaVerifyParam 字段两种形态。
+        // 兜底 captchaVerifyParam 字段两种形态。空回执不算通过：回 400 {ok:false}，
+        // 引导页据此保持按钮禁用并提示重试。
         const receipt = typeof j.receipt === "string" ? j.receipt
           : typeof j.captchaVerifyParam === "string" ? j.captchaVerifyParam : "";
-        state.captchaReceipt = receipt.trim();
-        send(200, "application/json", JSON.stringify({ ok: !!state.captchaReceipt }), { "Access-Control-Allow-Origin": "*" });
+        const trimmed = receipt.trim();
+        if (!trimmed) {
+          send(400, "application/json", JSON.stringify({ ok: false }), { "Access-Control-Allow-Origin": "*" });
+          return;
+        }
+        state.captchaReceipt = trimmed;
+        send(200, "application/json", JSON.stringify({ ok: true }), { "Access-Control-Allow-Origin": "*" });
       });
       return;
     }
@@ -4188,7 +4371,7 @@ async function startLocalOAuth(vendor, openFn, minter) {
           base: GLOBAL_HOST,
         });
         if (res.code !== 0 || !res.data?.access_token) {
-          return { type: "failed", error: `登录失败: ${res.msg ?? `code ${res.code}`}` };
+          return { type: "failed", error: `登录失败: ${loginCodeText(res.code, res.msg)}` };
         }
         const t = tokenFields(res.data);
         // GUI 显示名：拉 user-profile 取昵称（Google/z.ai 账号通常有昵称或邮箱）
@@ -4277,24 +4460,32 @@ async function boot(){
       SceneId:cfg.scene_id,mode:"popup",element:"#captchaEle",button:"#"+HIDDEN_TRIGGER_ID,
         captchaVerifyCallback:(params)=>{
           const receipt=typeof params==="string"?params:(params&&typeof params.captchaVerifyParam==="string"?params.captchaVerifyParam:JSON.stringify(params||{}));
+          window.__acReceiptOk=false;window.__acReceiptFailed=false;
           fetch("/captcha${q}",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({receipt})})
-            .then(()=>{window.__acReceiptSent=true;}).catch(()=>{window.__acReceiptSent=true;});
+            .then(async(response)=>{
+              let body={};
+              try{body=await response.json();}catch(_){}
+              if(response.ok && body.ok===true){window.__acReceiptOk=true;msg("滑块验证通过 ✓","ok");}
+              else{window.__acReceiptFailed=true;msg("安全验证未通过，请重试","err");}
+            }).catch(()=>{window.__acReceiptFailed=true;msg("安全验证未通过，请重试","err");});
           return {captchaResult:true};
         },
       onBizResultCallback:()=>{},getInstance:()=>{},
       slideStyle:{width:320,height:40},language:"cn",
-      onError:(err)=>{msg("安全验证出错: "+((err&&err.message)||"")+"，请点击重试","err");}
+      onError:(err)=>{msg("安全验证出错: "+((err&&err.message)||"")+"，请重试","err");}
     });
     msg("验证组件已就绪，正在弹出验证窗…","warn");
     setTimeout(()=>{document.getElementById("__acHiddenTrigger").click();},2300);
-    // 轮询等回执上报完成（回执 POST /captcha 在 captchaVerifyCallback 里异步发）
+    // 轮询等回执上报完成（回执 POST /captcha 在 captchaVerifyCallback 里异步发）。
+    // 只有 POST 回 {ok:true} 才算通过；失败（未通过/超时）保持按钮禁用并提示重试。
     const t0=Date.now();
     await (function pollReceipt(){
-      if(window.__acReceiptSent||Date.now()-t0>180000)return;
-      return new Promise(r=>setTimeout(r,500)).then(pollReceipt);
+      if(window.__acReceiptOk||window.__acReceiptFailed)return;
+      if(Date.now()-t0>180000)return;
+      return new Promise(r=>setTimeout(r,300)).then(pollReceipt);
     })();
-    window.__acReceiptSent=false;
-    msg("滑块验证通过 ✓","ok");
+    if(!window.__acReceiptOk){if(!window.__acReceiptFailed)msg("安全验证未通过，请重试","err");return;}
+    window.__acReceiptOk=false;
   }else{
     document.getElementById("stepCaptcha").textContent="无需安全验证 ✓";
   }

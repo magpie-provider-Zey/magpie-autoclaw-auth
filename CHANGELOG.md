@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 0.2.47-local.20261223-r4 — 2026-12-23 小改进批次
+
+- 验证码回执失败闭合：`/captcha` 空回执回 400 `{ok:false}`；引导页只在 `response.ok && body.ok===true` 置通过并解锁「继续授权」，失败/超时保持禁用并提示重试。
+- 登录码翻译：631001/631002/630014 在 refresh、`agent-send-code`、oauth-login 错误里翻成可执行中文提示（保留上游原话）；401001 归入 `signIn:"expired"`。
+- 额度用尽 403→429 带 `Retry-After`：有官方重置时刻报到那时（封顶 6h），没有按首档复核间隔 15 分钟（900 秒）。
+- 冷却 epoch：`createAccountCooldown` 的 `noteLimit/noteRisk` 递增 epoch，`blocked/get` 带 epoch；`loader.fetch` 用读到的 epoch 调 `clear`，在途旧成功不清新风控；无 epoch 的 `clear(key)` 照旧。
+- 810001 瞬时高峰限流：聊天自动按 Retry-After 短退避（≤2s）重试一次，仍失败回 429 保留上游文案，不记账号冷却。
+- SSE 首字前每 4 秒 `: keepalive` 注释（仅在 `desiredSize>0` 时写），首字/结束/取消即停；非流式不动。
+- 写回失败的续期在用量卡片挂「续期成功但还没写进存储，请重新登录或检查存储权限」提示行（写回恢复后消失），`auth.refresh` 返回值带 `message`。
+- 跨进程续期锁：`auth.refresh`/`refreshShared`/checkin `renewOnce` 接 `client.auth.lock`；锁内重读存储，另一进程刚轮换的新 RT 直接采用；锁内拿到的新令牌在释放锁之前写回存储（`afterRenew`，签到 `renewOnce` 与 `auth.refresh` 都走这条），别的进程拿到锁时读到的是新 RT；锁存在但 fn 前失败时抛 `lockFailed` 不无锁续期；无 lock 宿主走旧路。
+
+验证：`node --test` 80/80；`node scripts/check.mjs` CHECK_OK。
+
+未验证：3426 实机；真实阿里滑块/810001/锁的跨进程实测（均为离线 mock）。
+
 ## 0.2.47-local.20261223-r3 — 2026-12-23 停用账号提示与本地短路
 
 - 停用记录：任一出口看到上游停用原话（refresh 信封 message「您在使用过程中多次违规，账号已被停用…」、聊天 401/403、积分 401/403/410000、签到卡片 410004 等）就在 `autoclaw-usage.json` 的 `banned` 节点按账号键记 `{ at, until, said, providerId }`（脱敏原话，不存令牌；`bannedNote/bannedBlocked/bannedUntil/bannedClear`）。6 小时（`BANNED_HOLD_MS`）有效，跨宿主进程按 `at` 较大者合并；任一真实 2xx 写 `{ cleared: true, until: 0 }` 墓碑清除（无记录不写盘）；超过保留期（6h15m）自动清行。

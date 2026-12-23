@@ -15,6 +15,7 @@ export function freshState(t) {
   I.resetTrafficGuards()
   I.clearRefreshGates()
   I.clearRotatedMemo()
+  I.unsavedRenewals.clear()
   I.clearCampaignLedger()
   if (t?.after) t.after(() => { try { I.setUsageStatePath("") } catch {} })
   return dir
