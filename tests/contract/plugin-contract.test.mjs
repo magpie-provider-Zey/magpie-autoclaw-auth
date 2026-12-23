@@ -32,8 +32,12 @@ test("config 模型表满足 1M / K tag / 显示名 / 公开 id 规则", async (
     assert.ok(Object.keys(models).length >= 5)
     for (const [id, m] of Object.entries(models)) {
       assert.equal(m.id, id)
-      const core = id.replace(/^(zai|zaicoding)_/, "")
-      assert.ok(alnum(m.name).includes(alnum(core)), `${id} name ${m.name}`)
+      assert.ok(!/^(zai|zaicoding)_/.test(id), `${id} 公开 id 不得带厂商前缀`)
+      assert.ok(/^[a-z0-9][a-z0-9.\-]*$/.test(id), `${id} 公开 id 须是干净 slug`)
+      assert.ok(alnum(m.name).includes(alnum(id)), `${id} name ${m.name} 未含公开 id 字母数字`)
+      assert.ok(typeof m.api?.id === "string" && /^(zai|zaicoding)_/.test(m.api.id), `${id} api.id 须是上游 raw id`)
+      assert.notEqual(m.api.id, id, `${id} 公开 id 与 api.id 不得相同`)
+      assert.equal(m.api.url, pid === "autoclaw-cn" ? "https://autoglm-api.zhipuai.cn" : "https://autoglm-api.autoglm.ai")
       if (m.limit?.context >= 1_000_000) assert.equal(m.limit.context, 1_000_000)
       if (m.limit?.context < 1_000_000) assert.ok(m.tag?.startsWith(`${Math.round(m.limit.context / 1000)}K`))
       if (m.tag) assert.ok(m.tag.length <= 16)
@@ -66,6 +70,7 @@ test("catalogEntry / catalogRow：anthropic 行被解析为 anthropic-messages�
   assert.equal(row.rate, 2.25)
   assert.equal(row.attachment, true)
   assert.equal(row.api.id, "m1")
+  assert.equal(row.id, "m1")
 })
 
 test("catalogModels：TTL 缓存、single-flight、失败不缓存", async (t) => {
@@ -80,8 +85,12 @@ test("catalogModels：TTL 缓存、single-flight、失败不缓存", async (t) =
   })
   const token = "AT-CACHE-1"
   const rows1 = await I.catalogModels("autoclaw", token, {}, undefined)
-  assert.ok(rows1["zai_glm-5.4"])
-  assert.equal(rows1["zai_glm-5.4"].limit.context, 1_000_000)
+  assert.ok(rows1["glm-5.4"], "目录键是公开 id（去 zai_ 前缀）")
+  assert.equal(rows1["glm-5.4"].limit.context, 1_000_000)
+  assert.equal(rows1["glm-5.4"].api.id, "zai_glm-5.4", "api.id 留上游 raw id")
+  assert.equal(rows1["glm-5.4"].id, "glm-5.4")
+  assert.equal(rows1["glm-5.4"].name, "GLM-5.4")
+  assert.equal(rows1["zai_glm-5.4"], undefined)
   const rows2 = await I.catalogModels("autoclaw", token, {}, undefined)
   assert.equal(calls, 1)
   assert.equal(rows2, rows1)
@@ -104,7 +113,8 @@ test("catalogModels：并发请求共享一次上游", async (t) => {
     I.catalogModels("autoclaw", "AT-X", {}, undefined),
   ])
   assert.equal(calls, 1)
-  assert.ok(rows[0].zai_auto)
+  assert.ok(rows[0]["glm-auto"], "bare 目录 id zai_auto 的公开键是 glm-auto")
+  assert.equal(rows[0]["glm-auto"].api.id, "zai_auto")
   assert.equal(rows[1], rows[0])
   assert.equal(rows[2], rows[0])
 })
@@ -123,7 +133,7 @@ test("catalogModels：失败返回 null 且不缓存", async (t) => {
 
 test("loader.fetch 成功 2xx 回显归一；非 2xx 原样（透传 JSON）", async (t) => {
   freshState(t)
-  withFetch(t, async (url, init) => {
+  const calls = withFetch(t, async (url, init) => {
     if (String(url).includes("/userapi/")) return jsonResponse({ code: 0, data: {} })
     if (String(url).includes("/wallets") || String(url).includes("/wallet")) return jsonResponse({ code: 410000 })
     return sseResponse([
@@ -133,14 +143,26 @@ test("loader.fetch 成功 2xx 回显归一；非 2xx 原样（透传 JSON）", a
   })
   const p = await AutoclawAuthPlugin({ client: dummyClient }, {})
   const loader = await p.auth.loader(async () => fakeAuth())
+  // 公开 id 请求：发上游用 raw id，回显为公开 id
   const res = await loader.fetch("https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw/v1/chat/completions", {
+    method: "POST",
+    headers: new Headers({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }], stream: true }),
+  })
+  const text = await readAll(res)
+  const sent = JSON.parse(String(calls.find((c) => String(c.url).includes("/chat/completions")).init.body))
+  assert.equal(sent.model, "zai_glm-5.4", "转发时 body.model 映射回 raw id")
+  assert.ok(text.includes('"model":"glm-5.4"'), "回显归一到公开 id")
+  assert.ok(!text.includes("zai_glm-5.4"))
+  assert.ok(text.includes("data: [DONE]"))
+  // 旧 raw id 别名仍可用：同样映射到 raw 发上游，回显公开 id
+  const alias = await loader.fetch("https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw/v1/chat/completions", {
     method: "POST",
     headers: new Headers({ "Content-Type": "application/json" }),
     body: JSON.stringify({ model: "zai_glm-5.4", messages: [{ role: "user", content: "hi" }], stream: true }),
   })
-  const text = await readAll(res)
-  assert.ok(text.includes('"model":"zai_glm-5.4"'))
-  assert.ok(text.includes("data: [DONE]"))
+  const aliasText = await readAll(alias)
+  assert.ok(aliasText.includes('"model":"glm-5.4"'))
 })
 
 test("loader.fetch 冷却中本地 429，不发上游", async (t) => {
@@ -154,7 +176,7 @@ test("loader.fetch 冷却中本地 429，不发上游", async (t) => {
   const res = await loader.fetch("https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw/v1/chat/completions", {
     method: "POST",
     headers: new Headers({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ model: "zai_glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
   })
   assert.equal(res.status, 429)
   assert.ok(Number(res.headers.get("retry-after")) >= 1)

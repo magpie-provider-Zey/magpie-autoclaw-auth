@@ -8,10 +8,10 @@ test("JSON 顶层 model 改写，其他字段不动", async () => {
     status: 200,
     headers: { "Content-Type": "application/json", "Content-Length": "999" },
   })
-  const out = await normalizeServedModelResponse(res, "autoclaw/zai_glm-5.4")
+  const out = await normalizeServedModelResponse(res, "autoclaw/glm-5.4")
   assert.equal(out.headers.get("content-length"), null)
   const body = await out.json()
-  assert.equal(body.model, "autoclaw/zai_glm-5.4")
+  assert.equal(body.model, "autoclaw/glm-5.4")
   assert.equal(body.choices[0].message.content, "hi")
 })
 

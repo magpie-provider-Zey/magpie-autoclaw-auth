@@ -153,7 +153,7 @@ export function internalOf(providerID, conf, key, m) {
     id: key,
     providerID,
     name: m.name ?? key,
-    api: { id: m.id ?? key, url: m.provider?.api ?? conf.api ?? conf.options?.baseURL ?? "", npm: m.provider?.npm ?? conf.npm ?? "@ai-sdk/openai-compatible" },
+    api: { id: m.api?.id ?? m.id ?? key, url: m.provider?.api ?? m.api?.url ?? conf.api ?? conf.options?.baseURL ?? "", npm: m.provider?.npm ?? m.api?.npm ?? conf.npm ?? "@ai-sdk/openai-compatible" },
     status: m.status ?? "active",
     headers: m.headers ?? {},
     options: m.options ?? {},

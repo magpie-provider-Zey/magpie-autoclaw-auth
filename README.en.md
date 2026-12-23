@@ -36,17 +36,17 @@ Connects [magpie](https://usemagpie.ai) (and OpenCode) to AutoClaw. Package `@ma
 
 Read live from the managed gateway (`GET {gateway}/autoclaw-proxy/proxy/autoclaw-model-config`) with a 10-minute cache and single-flight; falls back to the built-in table. `creditCostFactor` becomes the model row `rate`.
 
-Built-in table (public id = upstream routeModelId):
+Built-in table (public ids drop the vendor prefix `zai_` / `zaicoding_`; the upstream raw routeModelId stays on `api.id` and keeps working as a request alias):
 
-| Public id | Display name | Context | Capabilities |
-|---|---|---|---|
-| `zai_auto` | GLM Auto (路由) | 200K (`tag: 200K`) | text · reasoning |
-| `zai_auto-fast` | GLM Auto Fast | 200K (`tag: 200K`) | text · reasoning |
-| `zaicoding_glm-5.3` | GLM-5.3 Coding | 1M | text · reasoning |
-| `zai_glm-5.4` | GLM-5.4 | 1M | text + image · reasoning (low / high / max) |
-| `zai_glm-5.3-flash` | GLM-5.3 Flash | 1M | text · reasoning |
+| Public id | Display name | Upstream raw id (`api.id`) | Context | Capabilities |
+|---|---|---|---|---|
+| `glm-auto` | GLM Auto | `zai_auto` | 200K (`tag: 200K`) | text · reasoning |
+| `glm-auto-fast` | GLM Auto Fast | `zai_auto-fast` | 200K (`tag: 200K`) | text · reasoning |
+| `glm-5.3` | GLM-5.3 | `zaicoding_glm-5.3` | 1M | text · reasoning |
+| `glm-5.4` | GLM-5.4 | `zai_glm-5.4` | 1M | text + image · reasoning (low / high / max) |
+| `glm-5.3-flash` | GLM-5.3-Flash | `zai_glm-5.3-flash` | 1M | text · reasoning |
 
-`autoclaw-cn` uses the same ids with 1M context.
+`autoclaw-cn` uses the same public ids with 1M context. Other models in the live catalog follow the same rule: the public id drops the `zai_` / `zaicoding_` prefix, `api.id` keeps the raw id, and the display name carries the public id's letters and digits (otherwise `(public id)` is appended) so the card never repeats the id beside the name. Requests may send the public id, the old raw alias or `api.id`; `body.model` is mapped back to the raw id upstream and 2xx echoes are normalized to the requested public id.
 
 ### Context and tag rules
 
@@ -68,7 +68,7 @@ magpie plugin add github:magpie-provider-Zey/magpie-autoclaw-auth
 magpie plugin login autoclaw "AutoClaw 网页登录（Google / z.ai）"
 magpie plugin login autoclaw-cn "AutoClaw 手机验证码登录（国内）"
 magpie plugin login autoclaw "AutoClaw 粘贴 accessToken 登录"
-magpie provider test autoclaw zai_auto
+magpie provider test autoclaw glm-auto
 ```
 
 **Overseas web OAuth**: the plugin takes one of the official callback ports on loopback (18432 / 19654 / 19723 / 53699), asks upstream whether a captcha is needed, and when it is, opens the local guide page in a hidden headless Edge/Chrome, drags the Aliyun slider along a human-like path, and exchanges the receipt for the authorize URL. The host opens it for Google / z.ai sign-in; the callback code is captured automatically. If the automatic slider fails the guide page opens for manual completion. `AUTOCLAW_AUTO_CAPTCHA=0` disables the automatic slider. The callback code must match the `state` issued with the authorize URL; every local request except the callback needs the `?k=` key from the guide URL; `AUTOCLAW_OAUTH_HOST` changes the listen address.

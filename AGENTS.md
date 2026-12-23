@@ -28,7 +28,8 @@ npm run probe      # 默认 dry-run；node scripts/probe-live.mjs --live 才读 
 
 1. **不碰宿主与凭据**：不改 `~/.config/magpie/**` 任何文件（测试用 `_internal.setUsageStatePath` 指到临时目录）；不打印 token / refresh / 手机号；上游请求头不带 `x-magpie-*`、`x-stainless-*`。
 2. **上下文与 tag**：>= 1,000,000 写 `1_000_000`；< 1M 保留真实值并写 `tag = Math.round(context/1000)+"K"`；tag <= 16 字且不拆代理对；未知不猜。
-3. **2xx 才改回显**：只改协议已知位置的 `model`（顶层 / `message.model` / `response.model`）；非 2xx 原样返回；SSE 逐帧保留分隔符；`[DONE]` 后停读。
+3. **2xx 才改回显**：只改协议已知位置的 `model`（顶层 / `message.model` / `response.model`），归一到请求的公开 id；非 2xx 原样返回；SSE 逐帧保留分隔符；`[DONE]` 后停读。
+3b. **模型 id**：公开 id 去 `zai_` / `zaicoding_` 前缀（`glm-5.4`、`glm-5.3-flash` 等），`api.id` 留上游 raw id；旧 raw id 是请求别名，转发前 `body.model` 映射回 raw；显示名须含公开 id 的字母数字串；check 断言只加严不能删弱。
 4. **安全默认**：`signin` 默认 false；`dump406` 默认 false；原生签到开关由宿主控制。
 5. **风控**：节流闸与冷却只在内存、有界；冷却期内不发上游；合成 429 的按模型额度不记账号冷却；403 风控退避 30 秒起翻倍封顶 10 分钟，2xx 清零。
 6. **验证码全自动**：国际版滑块用无头浏览器自动完成，失败回退引导页，不抛异常；`AUTOCLAW_AUTO_CAPTCHA=0` 关闭自动。CN 短信码人工输入。

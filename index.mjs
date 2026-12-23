@@ -608,10 +608,12 @@ function modelQuotaSyncFromDisk() {
 /** 上游说这个模型的免费额度用完了：记时刻与官方原话，恢复时刻只在官方给了周期时才写。 */
 function modelQuotaNote(accountKey, model, kind, said, source, resetHours, providerId = "") {
   const now = Date.now();
+  // 账本与目录事实统一用公开 id 作键（raw 别名映射到公开 id）。
+  const key = publicOfRequested(providerId, model);
   // 周期优先取调用方给的，其次解析官方原话（「24 小时后会进行重置」），
   // 再退回官方目录里该模型的 resetHours。三处都没有就不写 resetAt。
   const statedSecs = noticeResetSeconds(said);
-  const factHours = Number(catalogFactsOf(providerId, now, CATALOG_DISPLAY_TTL_MS)?.[model]?.resetHours);
+  const factHours = Number(catalogFactsOf(providerId, now, CATALOG_DISPLAY_TTL_MS)?.[key]?.resetHours);
   const hours = Number(resetHours)
     || (statedSecs ? statedSecs / 3600 : 0)
     || (Number.isFinite(factHours) && factHours > 0 ? factHours : 0);
@@ -620,11 +622,11 @@ function modelQuotaNote(accountKey, model, kind, said, source, resetHours, provi
   // 「成功」多数时候只是刷新最近成功时刻：没有要清的账就只改内存，
   // 每 5 分钟才落一次盘——成功调用很频繁，每次都重写整个账本既浪费，
   // 也放大两个宿主互相覆盖的窗口。要清掉一条「用尽」时立即落盘。
-  const prev = modelQuotaRead(accountKey, model) ?? {};
+  const prev = modelQuotaRead(accountKey, key) ?? {};
   const clearsLedger = !marking && Boolean(prev.exhaustedAt);
   const lastFlush = Date.parse(prev.flushedAt ?? "");
   const flush = marking || clearsLedger || !Number.isFinite(lastFlush) || now - lastFlush > MODEL_QUOTA_FLUSH_MS;
-  return modelQuotaWrite(accountKey, model, {
+  return modelQuotaWrite(accountKey, key, {
     ...(kind === "exhausted"
       ? {
           exhaustedAt: new Date(now).toISOString(),
@@ -735,7 +737,7 @@ function modelQuotaWindows(providerId, auth, now = Date.now(), extraIds = []) {
     const statedSecs = noticeResetSeconds(row.said) ?? (fact.resetHours ? fact.resetHours * 3600 : undefined);
     const resetsAt = new Date(modelQuotaHoldUntil(row)).toISOString();
     out.push({
-      name: fact.name ?? autoclawModels(providerId)[id]?.name ?? id,
+      name: autoclawModels(providerId)[id]?.name ?? (fact.name ? displayNameFor({ name: fact.name }, id, null) : id),
       models: [id],
       used: 100,
       resetsAt,
@@ -987,31 +989,140 @@ function limitAndTagFor(context, output, existingTag) {
   return { limit, tag: tag || undefined };
 }
 
-/** 模型清单：键 = magpie 里显示的 id；值里的 id = 上游接受的 routeModelId。 */
-function overseasModels() {
+// ---------------------------------------------------------------------------
+// 公开 id ↔ 上游 routeModelId（fork 新增）
+// magpie 卡片的匹配规则：id 与显示名都做「去非字母数字 + 小写」，显示名不含
+// id 时会把 id 当小字追加到卡上。上游 raw id 带厂商前缀（zai_ / zaicoding_），
+// 直接当公开 id 用必然触发小字追加，所以在册 5 个模型显式映射；其余目录模型
+// 按同一规则去前缀。绝不编造版本：raw id 里没有的版本不猜，分不清就先用
+// magpie 的模型实验室跑模型指纹确认。
+// ---------------------------------------------------------------------------
+const PUBLIC_ID_BY_RAW = {
+  "zai_auto": "glm-auto",
+  "zai_auto-fast": "glm-auto-fast",
+  "zaicoding_glm-5.3": "glm-5.3",
+  "zai_glm-5.4": "glm-5.4",
+  "zai_glm-5.3-flash": "glm-5.3-flash",
+};
+const SDK_NPM = "@ai-sdk/openai-compatible";
+
+/** 上游 routeModelId → 公开 id：在册表优先；其余去 zai_/zaicoding_ 前缀（结果须是干净 slug）。 */
+function publicIdOf(raw) {
+  const id = String(raw ?? "").trim();
+  if (!id) return id;
+  if (Object.prototype.hasOwnProperty.call(PUBLIC_ID_BY_RAW, id)) return PUBLIC_ID_BY_RAW[id];
+  const stripped = id.replace(/^(?:zai|zaicoding)_/, "");
+  if (stripped && stripped !== id && !/[\/\s]/.test(stripped)) return stripped;
+  return id;
+}
+
+// 实时目录记下的 public → raw 别名（loader 收到公开 id 时映射回 raw；仅进程内有效）。
+const rawByPublic = new Map();
+function rememberRawAlias(publicId, raw) {
+  if (publicId && raw && publicId !== raw) rawByPublic.set(publicId, raw);
+}
+
+function hostOf(providerId) {
+  return providerId === "autoclaw-cn" ? CN_HOST : GLOBAL_HOST;
+}
+
+function otherProvider(providerId) {
+  return providerId === "autoclaw-cn" ? "autoclaw" : "autoclaw-cn";
+}
+
+/**
+ * 请求里的 model（公开 id、旧 raw 别名或 magpie 按 api.id 传的 raw）→ 发上游
+ * 的 routeModelId。在册模型查表；实时目录模型用目录记下的别名或目录事实；
+ * 未知原样透传（上游自会拒绝，不在插件里编）。
+ */
+function rawOfRequested(providerId, asked) {
+  const id = String(asked ?? "").trim();
+  if (!id) return id;
+  if (rawByPublic.has(id)) return rawByPublic.get(id);
+  for (const pid of [providerId, otherProvider(providerId)]) {
+    const table = autoclawModels(pid);
+    if (Object.prototype.hasOwnProperty.call(table, id)) return table[id].api?.id ?? table[id].id;
+    for (const m of Object.values(table)) if (m.api?.id === id || m.id === id) return m.api?.id ?? id;
+  }
+  const facts = catalogFactsOf(providerId, Date.now(), CATALOG_DISPLAY_TTL_MS);
+  for (const [pub, fact] of Object.entries(facts ?? {})) {
+    if (pub === id && fact?.raw) return fact.raw;
+    if (fact?.raw === id) return id;
+  }
+  return id;
+}
+
+/** 请求里的 model → 公开 id（回显与按模型额度账本的统一键；不在册时按同一规则推导）。 */
+function publicOfRequested(providerId, asked) {
+  const id = String(asked ?? "").trim();
+  if (!id) return id;
+  for (const pid of [providerId, otherProvider(providerId)]) {
+    const table = autoclawModels(pid);
+    if (Object.prototype.hasOwnProperty.call(table, id)) return id;
+    for (const [pub, m] of Object.entries(table)) if (m.api?.id === id || m.id === id) return pub;
+  }
+  const facts = catalogFactsOf(providerId, Date.now(), CATALOG_DISPLAY_TTL_MS);
+  for (const [pub, fact] of Object.entries(facts ?? {})) {
+    if (pub === id || fact?.raw === id) return pub;
+  }
+  return publicIdOf(id);
+}
+
+function slugOfModel(name) {
+  return String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** 显示名必须让卡片匹配通过：去非字母数字小写后包含公开 id 的同样处理。 */
+function nameCovers(name, publicId) {
+  return Boolean(name) && slugOfModel(name).includes(slugOfModel(publicId));
+}
+
+/**
+ * 目录行的显示名：在册模型用内置表名（保证回退与实时目录同一张卡）；其余用
+ * 目录名，目录名不含公开 id 时按去厂商前缀/去尾括号调整；仍不满足就用公开
+ * id 本身——绝不发明 raw id 里没有的版本。
+ */
+function displayNameFor(entry, publicId, known) {
+  if (entry.bare === true) return known?.name ?? publicId;
+  if (known?.name && nameCovers(known.name, publicId)) return known.name;
+  if (nameCovers(entry.name, publicId)) return entry.name;
+  const adjusted = String(entry.name)
+    .replace(/^(?:zai|zaicoding)[\s_-]*/i, "")
+    .replace(/[（(][^（）()]*[）)]\s*$/, "")
+    .trim();
+  if (nameCovers(adjusted, publicId)) return adjusted;
+  return `${entry.name} (${publicId})`;
+}
+
+/** 模型清单：键 = magpie 里显示的公开 id；id = 公开 id；api.id = 发上游的 routeModelId（raw）。 */
+function overseasModels(providerId = "autoclaw") {
   // Live verified overseas catalog: zai_glm-5-turbo and tdpsk_deepseek-* are gone upstream (400 非法模型).
+  const url = hostOf(providerId);
+  const row = (rawId, spec) => ({ id: publicIdOf(rawId), api: { id: rawId, url, npm: SDK_NPM }, ...spec });
   return {
-    "zai_auto": { name: "GLM Auto (路由)", id: "zai_auto", limit: { context: 200000, output: 32000 }, tag: "200K", reasoning: true, tool_call: true },
-    "zai_auto-fast": { name: "GLM Auto Fast", id: "zai_auto-fast", limit: { context: 200000, output: 32000 }, tag: "200K", reasoning: true, tool_call: true },
-    "zaicoding_glm-5.3": { name: "GLM-5.3 Coding", id: "zaicoding_glm-5.3", limit: { context: 1000000, output: 131072 }, reasoning: true, tool_call: true },
-    "zai_glm-5.4": { name: "GLM-5.4", id: "zai_glm-5.4", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zai_glm-5.3-flash": { name: "GLM-5.3 Flash", id: "zai_glm-5.3-flash", limit: { context: 1000000, output: 32000 }, reasoning: true, tool_call: true },
+    "glm-auto": row("zai_auto", { name: "GLM Auto", limit: { context: 200000, output: 32000 }, tag: "200K", reasoning: true, tool_call: true }),
+    "glm-auto-fast": row("zai_auto-fast", { name: "GLM Auto Fast", limit: { context: 200000, output: 32000 }, tag: "200K", reasoning: true, tool_call: true }),
+    "glm-5.3": row("zaicoding_glm-5.3", { name: "GLM-5.3", limit: { context: 1000000, output: 131072 }, reasoning: true, tool_call: true }),
+    "glm-5.4": row("zai_glm-5.4", { name: "GLM-5.4", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS }),
+    "glm-5.3-flash": row("zai_glm-5.3-flash", { name: "GLM-5.3-Flash", limit: { context: 1000000, output: 32000 }, reasoning: true, tool_call: true }),
   };
 }
 
 /** The CN live managed-model catalog, saved by AutoClaw 2.1.0. */
-function managedModels() {
+function managedModels(providerId = "autoclaw-cn") {
+  const url = hostOf(providerId);
+  const row = (rawId, spec) => ({ id: publicIdOf(rawId), api: { id: rawId, url, npm: SDK_NPM }, ...spec });
   return {
-    "zai_auto": { name: "Auto", id: "zai_auto", limit: { context: 1000000, output: 393216 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zai_auto-fast": { name: "Auto-Fast", id: "zai_auto-fast", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zaicoding_glm-5.3": { name: "GLM-5.3", id: "zaicoding_glm-5.3", limit: { context: 1000000, output: 307200 }, reasoning: true, attachment: false, tool_call: true, variants: VARIANTS },
-    "zai_glm-5.4": { name: "GLM-5.4", id: "zai_glm-5.4", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zai_glm-5.3-flash": { name: "GLM-5.3-Flash", id: "zai_glm-5.3-flash", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "glm-auto": row("zai_auto", { name: "GLM Auto", limit: { context: 1000000, output: 393216 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS }),
+    "glm-auto-fast": row("zai_auto-fast", { name: "GLM Auto Fast", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS }),
+    "glm-5.3": row("zaicoding_glm-5.3", { name: "GLM-5.3", limit: { context: 1000000, output: 307200 }, reasoning: true, attachment: false, tool_call: true, variants: VARIANTS }),
+    "glm-5.4": row("zai_glm-5.4", { name: "GLM-5.4", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS }),
+    "glm-5.3-flash": row("zai_glm-5.3-flash", { name: "GLM-5.3-Flash", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS }),
   };
 }
 
 function autoclawModels(providerId = "autoclaw") {
-  return providerId === "autoclaw-cn" ? managedModels() : overseasModels();
+  return providerId === "autoclaw-cn" ? managedModels(providerId) : overseasModels(providerId);
 }
 
 // The official client (AutoClaw 2.5.3) reads its model list from the managed
@@ -1152,10 +1263,12 @@ function catalogEntry(raw) {
   };
 }
 
-/** The runtime row magpie's host expects, built on a row it gave (same api url, npm, headers). */
+/** The runtime row magpie's host expects, built on a row it gave (same api url, npm, headers).
+ *  id = 公开 id（去厂商前缀）；api.id = 上游 raw routeModelId（请求体里发这个）。 */
 function catalogRow(entry, providerId, given, template) {
+  const publicId = publicIdOf(entry.id);
   const base = given ?? template ?? {};
-  const known = autoclawModels(providerId)[entry.id];
+  const known = autoclawModels(providerId)[publicId];
   const bare = entry.bare === true;
   const reasoning = bare ? (known?.reasoning ?? false) : entry.reasoning;
   const image = bare ? (known?.attachment ?? false) : entry.image;
@@ -1167,9 +1280,9 @@ function catalogRow(entry, providerId, given, template) {
     : known?.variants ?? (providerId === "autoclaw-cn" && reasoning ? VARIANTS : {});
   return {
     ...base,
-    id: entry.id,
+    id: publicId,
     providerID: base.providerID ?? providerId,
-    name: entry.bare ? (known?.name ?? entry.id) : entry.name,
+    name: displayNameFor(entry, publicId, known),
     ...(limit ? { limit } : {}),
     ...(tag ? { tag } : {}),
     reasoning,
@@ -1266,12 +1379,15 @@ async function catalogModels(providerId, accessToken, given = {}, signal) {
       const entry = catalogEntry(raw);
       // The client drops the whole list when one entry is malformed.
       if (!entry) return null;
-      if (rows[entry.id]) continue;
       // Requests go out on OpenAI's chat completions; an Anthropic-wire model can't.
       if (entry.api === "anthropic-messages") continue;
       if (gatedOut(entry.gates, ctx)) continue;
-      rows[entry.id] = catalogRow(entry, providerId, given?.[entry.id], template);
-      facts[entry.id] = {
+      const publicId = publicIdOf(entry.id);
+      if (rows[publicId]) continue;
+      rememberRawAlias(publicId, entry.id);
+      rows[publicId] = catalogRow(entry, providerId, given?.[publicId], template);
+      facts[publicId] = {
+        raw: entry.id,
         name: entry.name,
         ...(entry.forbiddenNotice ? { forbiddenNotice: entry.forbiddenNotice } : {}),
         ...(entry.resetHours ? { resetHours: entry.resetHours } : {}),
@@ -2939,18 +3055,28 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               let routeModel = "";
               let nextBody = init?.body;
               let sent = null;
+              let askedModel = "";
               const rewritten = autoclawRewriteBody(init?.body);
               if (rewritten) {
                 sent = rewritten;
-                routeModel = String(rewritten.model ?? "");
-                nextBody = JSON.stringify(rewritten);
+                askedModel = String(rewritten.model ?? "");
+                routeModel = rawOfRequested(providerId, askedModel);
+                if (sent.model !== routeModel) sent.model = routeModel;
+                nextBody = JSON.stringify(sent);
                 headers.delete("content-length");
               } else {
                 try {
                   sent = JSON.parse(String(init?.body ?? "{}"));
-                  routeModel = String(sent?.model ?? "");
+                  askedModel = String(sent?.model ?? "");
+                  routeModel = rawOfRequested(providerId, askedModel);
+                  if (sent && typeof sent === "object" && sent.model !== routeModel) {
+                    sent.model = routeModel;
+                    nextBody = JSON.stringify(sent);
+                    headers.delete("content-length");
+                  }
                 } catch {}
               }
+              const echoModel = publicOfRequested(providerId, askedModel);
               const ctx = { accountKey, model: routeModel, providerId };
               // The official 2.0.3 fingerprint, except Linux omits X-Tm because
               // the gateway still refuses its official "linux" value (#367).
@@ -2959,18 +3085,18 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               const tryFetch = (host) =>
                 fetch(`${host}${CHAT_PATH}`, { ...init, headers, body: nextBody, signal: init?.signal });
               // 2xx 回显归一为请求的公开模型 id；错误响应原样走 explained。
-              const served = async (res, body, model) => {
+              const served = async (res, body) => {
                 const out = await explained(res, body, providerId, options);
                 if (!out.ok) return out;
                 accountCooldown.clear(accountKey);
-                return normalizeServedModelResponse(out, model);
+                return normalizeServedModelResponse(out, echoModel);
               };
 
               const res1 = await tryFetch(hosts[0]);
               if (res1.status !== 401 && res1.status !== 403) {
-                if (res1.ok) modelQuotaNote(accountKey, routeModel, "ok");
+                if (res1.ok) modelQuotaNote(accountKey, routeModel, "ok", undefined, undefined, undefined, providerId);
                 else noteUpstreamFailure(accountKey, res1);
-                return served(res1, nextBody, routeModel);
+                return served(res1, nextBody);
               }
               // a spent quota or a ban is the account's on every host: not asked again
               const spent1 = await refusedNotSignIn(res1, ctx);
@@ -3021,15 +3147,18 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
                   headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" },
                 });
               }
-              if (res2.ok) modelQuotaNote(accountKey, routeModel, "ok");
+              if (res2.ok) modelQuotaNote(accountKey, routeModel, "ok", undefined, undefined, undefined, providerId);
               else noteUpstreamFailure(accountKey, res2);
-              return served(res2, nextBody, routeModel);
+              return served(res2, nextBody);
             }
 
             // The CN managed gateway is the AutoClaw 2.1.0 account-points
             // channel. It requires the system prefix and rejects max_tokens.
-            const { payload, model } = rewriteManagedBody(init?.body);
-            const headers = managedHeaders(accessToken, model);
+            const { payload, model: askedModel } = rewriteManagedBody(init?.body);
+            const routeModel = rawOfRequested(providerId, askedModel);
+            if (payload.model !== routeModel) payload.model = routeModel;
+            const echoModel = publicOfRequested(providerId, askedModel);
+            const headers = managedHeaders(accessToken, routeModel);
             const sentBody = JSON.stringify(payload);
             const res = await fetch(MANAGED_HOST + CN_CHAT_PATH, {
               ...init,
@@ -3038,14 +3167,14 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               body: sentBody,
             });
             if (res.status !== 401 && res.status !== 403) {
-              if (res.ok) modelQuotaNote(accountKey, model, "ok");
+              if (res.ok) modelQuotaNote(accountKey, routeModel, "ok", undefined, undefined, undefined, providerId);
               else noteUpstreamFailure(accountKey, res);
               const out = await explained(res, sentBody, providerId, options);
               if (!out.ok) return out;
               accountCooldown.clear(accountKey);
-              return normalizeServedModelResponse(out, model);
+              return normalizeServedModelResponse(out, echoModel);
             }
-            const spent = await refusedNotSignIn(res, { accountKey, model, providerId });
+            const spent = await refusedNotSignIn(res, { accountKey, model: routeModel, providerId });
             if (spent) { noteRefusalCooldown(accountKey, spent); return spent; }
             const kept = await keptRefusal(res.status, await res.text().catch(() => ""), accessToken, credits, sentBody);
             if (kept) return kept;
@@ -3976,6 +4105,7 @@ export const _internal = {
   signInHolds, refusalWords, walletRoutes, fetchWallets, walletsError,
   makePluginForTest: makeAutoclawPlugin,
   catalogModels, catalogEntry, catalogHeaders, catalogUrl, gatedOut, autoclawModels,
+  PUBLIC_ID_BY_RAW, publicIdOf, rawOfRequested, publicOfRequested, displayNameFor, nameCovers,
   catalogQuotaFacts, catalogFactsOf, noticeResetSeconds, beijingClock,
   modelQuotaRead, modelQuotaNote, modelQuotaBlocked, modelQuotaWindows, modelQuotaHoldMs, modelQuotaHoldUntil,
   clearModelQuota: () => { modelQuotaMemo.clear(); catalogFacts.clear(); },

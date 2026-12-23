@@ -36,17 +36,17 @@
 
 模型表跟官方客户端一样从托管网关实时读取（`GET {gateway}/autoclaw-proxy/proxy/autoclaw-model-config`），带 10 分钟缓存与 single-flight；读不到时回退到内置表。按客户端版本或渠道隐藏的模型、Anthropic 协议的模型不列出。目录里的 `creditCostFactor` 写进模型行 `rate`。
 
-内置表（公开 id = 上游 routeModelId）：
+内置表（公开 id 去厂商前缀：`zai_` / `zaicoding_` 不进公开 id；上游 raw routeModelId 留在 `api.id` 并作为请求别名继续可用）：
 
-| 公开 id | 显示名 | 上下文 | 能力 |
-|---|---|---|---|
-| `zai_auto` | GLM Auto (路由) | 200K（`tag: 200K`） | 文本 · 思考 |
-| `zai_auto-fast` | GLM Auto Fast | 200K（`tag: 200K`） | 文本 · 思考 |
-| `zaicoding_glm-5.3` | GLM-5.3 Coding | 1M | 文本 · 思考 |
-| `zai_glm-5.4` | GLM-5.4 | 1M | 文本 + 图片 · 思考（low / high / max） |
-| `zai_glm-5.3-flash` | GLM-5.3 Flash | 1M | 文本 · 思考 |
+| 公开 id | 显示名 | 上游 raw id（`api.id`） | 上下文 | 能力 |
+|---|---|---|---|---|
+| `glm-auto` | GLM Auto | `zai_auto` | 200K（`tag: 200K`） | 文本 · 思考 |
+| `glm-auto-fast` | GLM Auto Fast | `zai_auto-fast` | 200K（`tag: 200K`） | 文本 · 思考 |
+| `glm-5.3` | GLM-5.3 | `zaicoding_glm-5.3` | 1M | 文本 · 思考 |
+| `glm-5.4` | GLM-5.4 | `zai_glm-5.4` | 1M | 文本 + 图片 · 思考（low / high / max） |
+| `glm-5.3-flash` | GLM-5.3-Flash | `zai_glm-5.3-flash` | 1M | 文本 · 思考 |
 
-`autoclaw-cn` 的内置表同 id，上下文统一 1M。
+`autoclaw-cn` 的内置表同公开 id，上下文统一 1M。实时目录里的其它模型按同一规则呈现：公开 id 去掉 `zai_` / `zaicoding_` 前缀，`api.id` 留 raw id，显示名须包含公开 id 的字母数字串（不含时附加 `(公开 id)`），避免卡片上重复显示 id。请求可以发公开 id、旧的 raw id 别名或 `api.id`，转发时 `body.model` 一律映射回 raw id；2xx 回显归一到请求的公开 id。
 
 ### 上下文与 tag 规则
 
@@ -68,7 +68,7 @@ magpie plugin add github:magpie-provider-Zey/magpie-autoclaw-auth
 magpie plugin login autoclaw "AutoClaw 网页登录（Google / z.ai）"
 magpie plugin login autoclaw-cn "AutoClaw 手机验证码登录（国内）"
 magpie plugin login autoclaw "AutoClaw 粘贴 accessToken 登录"
-magpie provider test autoclaw zai_auto
+magpie provider test autoclaw glm-auto
 magpie quota
 ```
 

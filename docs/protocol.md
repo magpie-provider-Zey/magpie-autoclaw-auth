@@ -32,9 +32,11 @@
 `GET /autoclaw-proxy/proxy/autoclaw-model-config` 返回 `{ models: [...] }`（最多 128 条），每条 `id`、`name`、`api`、`reasoning`、`input`、`contextWindow`、`maxTokens`、`reasoningLevels`、`metadata.gates`（`entitlement` / `experiment` / `channel`）、`metadata.forbiddenNotice`、`creditCostFactor`。
 
 - 隐藏（`gates` 不满足）、Anthropic 协议（`api` 含 anthropic）不列出。
+- 公开 id：目录条目 id 去 `zai_` / `zaicoding_` 前缀作为公开 id（在册五个模型有显式映射）；`api.id` 留上游 raw id，转发时 `body.model` 映射回 raw；2xx 回显归一到请求的公开 id。显示名须含公开 id 的字母数字串（`displayNameFor` 缺时附加 `(公开 id)`）。
 - 上下文：`contextWindow` 经 `normalizeContextLimit`（>= 1,000,000 → 1,000,000；< 1M 保留并写 K tag；<= 0/缺 不写 `limit`）。
 - `creditCostFactor` → 行 `rate`（0 或非数不写）。
 - 目录缓存：TTL 10 分钟，key = providerId + token 哈希前 16 位，上限 64 条；同 key 在途共享；成功写缓存，失败回退内置表不写缓存。
+- 目录事实（`autoclaw-usage.json` 的 `catalog` 节点）按公开 id 记账，并记 `raw` 原始 id 供别名查找。
 
 ## 错误码
 
@@ -47,7 +49,7 @@
 
 ## 回显与上下文规则
 
-- 2xx：顶层 `model`、`message.model`、`response.model` 改写为请求的公开 id。
+- 2xx：顶层 `model`、`message.model`、`response.model` 改写为请求的公开 id（不是 raw id）。
 - SSE：逐帧保留分隔符与换行；`reasoning_content` ↔ `reasoning` 空值桥接；chat 流缺 `data: [DONE]` 补齐；见到 `[DONE]` 停读并取消上游 reader。
 - 上下文：见上「模型目录字段」。
 

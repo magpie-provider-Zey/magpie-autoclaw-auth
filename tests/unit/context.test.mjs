@@ -20,15 +20,25 @@ test("上下文 >= 1M 统一写 1000000，1M 不带 tag", (t) => {
   }
 })
 
-test("zai_auto / zai_auto-fast 保留 200000 并写 200K tag", (t) => {
+test("公开 id 去厂商前缀：glm-auto / glm-auto-fast 保留 200000 并写 200K tag，api.id 留 raw", (t) => {
   freshState(t)
   const m = I.autoclawModels("autoclaw")
-  assert.equal(m.zai_auto.limit.context, 200000)
-  assert.equal(m.zai_auto.tag, "200K")
-  assert.equal(m["zai_auto-fast"].tag, "200K")
-  assert.equal(m.zai_glm_5_4?.name ?? m["zai_glm-5.4"].name, "GLM-5.4")
-  assert.ok(m["zai_glm-5.4"])
-  assert.ok(I.autoclawModels("autoclaw-cn")["zai_glm-5.4"])
+  assert.equal(m["glm-auto"].limit.context, 200000)
+  assert.equal(m["glm-auto"].tag, "200K")
+  assert.equal(m["glm-auto"].api.id, "zai_auto")
+  assert.equal(m["glm-auto"].id, "glm-auto")
+  assert.equal(m["glm-auto-fast"].tag, "200K")
+  assert.equal(m["glm-auto-fast"].api.id, "zai_auto-fast")
+  assert.equal(m["glm-5.4"].name, "GLM-5.4")
+  assert.equal(m["glm-5.4"].api.id, "zai_glm-5.4")
+  assert.equal(m["glm-5.3"].api.id, "zaicoding_glm-5.3")
+  assert.equal(m["glm-5.3-flash"].api.id, "zai_glm-5.3-flash")
+  assert.ok(m["glm-5.4"])
+  assert.ok(I.autoclawModels("autoclaw-cn")["glm-5.4"])
+  for (const [id, row] of Object.entries(m)) {
+    assert.ok(!/^(zai|zaicoding)_/.test(id), `${id} 公开 id 不得带厂商前缀`)
+    assert.equal(row.id, id)
+  }
 })
 
 test("catalogRow: 1048576→1000000、200000→200K、>=4M→1000000、无 context 不写 limit", (t) => {

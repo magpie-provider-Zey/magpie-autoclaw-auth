@@ -52,7 +52,11 @@ try {
   const decoded = pkg.magpie.icon.startsWith("data:image/svg+xml;base64,") ? Buffer.from(pkg.magpie.icon.split(",")[1], "base64").toString("utf8") : decodeURIComponent(raw)
   if (decoded.replace(/\s+/g, "") !== iconSvg.replace(/\s+/g, "")) fail("magpie.icon 与 assets/icon.svg 不是同一份 SVG")
 } catch (e) { fail("icon 比对失败：" + e.message) }
-if (!readme.includes("zai_glm-5.4")) fail("README.md 模型表缺 zai_glm-5.4")
+for (const id of ["glm-auto", "glm-auto-fast", "glm-5.3", "glm-5.4", "glm-5.3-flash"]) {
+  if (!readme.includes("`" + id + "`")) fail(`README.md 模型表缺 ${id}`)
+}
+const tableRows = readme.split("## 模型目录")[1]?.split("##")[0] ?? ""
+if (/^\| `(zai|zaicoding)_/m.test(tableRows)) fail("README.md 模型表仍把旧 raw id 当公开 id")
 
 // syntax: every .mjs at root, scripts/, tests/unit, tests/contract
 const syntaxTargets = []
@@ -82,14 +86,19 @@ for (const [fn, pid] of [[mod.AutoclawAuthPlugin, "autoclaw"], [mod.AutoclawCnAu
   if (!models || Object.keys(models).length === 0) { fail(`${pid} config 模型为空`); continue }
   for (const [id, m] of Object.entries(models)) {
     if (!m.name) fail(`${pid}/${id} 缺 name`)
+    if (m.id !== id) fail(`${pid}/${id} id 不一致`)
     if (!(m.api?.id || m.id)) fail(`${pid}/${id} 缺 api.id`)
+    if (/^(zai|zaicoding)_/.test(id)) fail(`${pid}/${id} 公开 id 带厂商前缀`)
+    if (!/^[a-z0-9][a-z0-9.\-]*$/.test(id)) fail(`${pid}/${id} 公开 id 不是干净 slug`)
+    if (!/^(zai|zaicoding)_/.test(String(m.api?.id ?? ""))) fail(`${pid}/${id} api.id 须留上游 raw id，实际 ${m.api?.id}`)
+    if (m.api?.id === id) fail(`${pid}/${id} 公开 id 与 api.id 不得相同`)
+    if (!alnum(m.name).includes(alnum(id))) fail(`${pid}/${id} 显示名未含公开 id 字母数字（前端会追加 raw id）`)
     if (m.limit?.context >= 1_000_000 && m.limit.context !== 1_000_000) fail(`${pid}/${id} 1M 未归一`)
     if (m.limit?.context < 1_000_000) {
       const want = `${Math.round(m.limit.context / 1000)}K`
       if (!String(m.tag ?? "").startsWith(want)) fail(`${pid}/${id} tag 应以 ${want} 开头`)
     }
     if (m.tag && m.tag.length > 16) fail(`${pid}/${id} tag 超 16 字`)
-    if (!alnum(m.name).includes(alnum(id.replace(/^(zai|zaicoding)_/, "")))) fail(`${pid}/${id} 显示名未含 id`)
   }
 }
 for (const [pid, table] of [["autoclaw", I.autoclawModels("autoclaw")], ["autoclaw-cn", I.autoclawModels("autoclaw-cn")]]) {
@@ -98,6 +107,33 @@ for (const [pid, table] of [["autoclaw", I.autoclawModels("autoclaw")], ["autocl
     if (m.tag && m.tag.length > 16) fail(`_internal.${pid}/${id} tag 超 16`)
   }
 }
+// 公开 id ↔ raw 别名：在册五个模型映射表、apiId 往返、显示名覆盖
+const expectMap = {
+  "glm-auto": "zai_auto",
+  "glm-auto-fast": "zai_auto-fast",
+  "glm-5.3": "zaicoding_glm-5.3",
+  "glm-5.4": "zai_glm-5.4",
+  "glm-5.3-flash": "zai_glm-5.3-flash",
+}
+for (const [pub, raw] of Object.entries(expectMap)) {
+  if (I.publicIdOf(raw) !== pub) fail(`publicIdOf(${raw}) 应为 ${pub}，实际 ${I.publicIdOf(raw)}`)
+  if (I.rawOfRequested("autoclaw", pub) !== raw) fail(`rawOfRequested(autoclaw, ${pub}) 应为 ${raw}`)
+  if (I.rawOfRequested("autoclaw", raw) !== raw) fail(`rawOfRequested(autoclaw, ${raw}) 应为 ${raw}`)
+  if (I.publicOfRequested("autoclaw", raw) !== pub) fail(`publicOfRequested(autoclaw, ${raw}) 应为 ${pub}`)
+  if (I.publicOfRequested("autoclaw", pub) !== pub) fail(`publicOfRequested(autoclaw, ${pub}) 应为 ${pub}`)
+  if (I.rawOfRequested("autoclaw-cn", pub) !== raw) fail(`rawOfRequested(autoclaw-cn, ${pub}) 应为 ${raw}`)
+  if (I.publicOfRequested("autoclaw-cn", raw) !== pub) fail(`publicOfRequested(autoclaw-cn, ${raw}) 应为 ${pub}`)
+}
+if (new Set(Object.values(I.PUBLIC_ID_BY_RAW)).size !== Object.keys(I.PUBLIC_ID_BY_RAW).length) fail("PUBLIC_ID_BY_RAW 公开 id 重名")
+// 目录行：公开键、api.id=raw、显示名含公开 id
+const rowPub = I.catalogRow({ id: "zai_glm-5.4", name: "GLM-5.4", contextWindow: 1048576, maxTokens: 131072, reasoning: true, image: true }, "autoclaw", {}, {})
+if (rowPub.id !== "glm-5.4") fail(`catalogRow 公开 id 应为 glm-5.4，实际 ${rowPub.id}`)
+if (rowPub.api?.id !== "zai_glm-5.4") fail(`catalogRow api.id 应为 raw，实际 ${rowPub.api?.id}`)
+if (!alnum(rowPub.name).includes(alnum(rowPub.id))) fail(`catalogRow 显示名 ${rowPub.name} 未含公开 id`)
+const rowUnknown = I.catalogRow({ id: "zai_mystery-1.0", name: "Mystery 1.0", contextWindow: 200000, maxTokens: 8000, reasoning: false, image: false }, "autoclaw", {}, {})
+if (rowUnknown.id !== "mystery-1.0") fail(`catalogRow 未去厂商前缀：${rowUnknown.id}`)
+if (rowUnknown.api?.id !== "zai_mystery-1.0") fail("catalogRow 未知模型 api.id 应为 raw")
+if (!alnum(rowUnknown.name).includes(alnum(rowUnknown.id))) fail(`catalogRow 未知模型显示名 ${rowUnknown.name} 未含公开 id`)
 const merged = I.mergeModelTag("131K", "很长很长的标签名称测试")
 if (merged.length > 16) fail("mergeModelTag 超 16")
 if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(merged)) fail("mergeModelTag 产生孤立代理对")
