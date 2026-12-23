@@ -23,6 +23,43 @@ import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { Buffer } from "node:buffer";
 import * as http from "node:http";
+import { normalizeServedModelResponse } from "./echo.mjs";
+import { createAccountCooldown, createPacingGate } from "./pacing.mjs";
+import { redactText } from "./redact.mjs";
+import { mintGuideCaptcha, humanDragSteps, findBrowser } from "./captcha-auto.mjs";
+
+// ---------------------------------------------------------------------------
+// 并发/节流/冷却闸（fork 新增）：按账号键分桶，跨请求共享
+// ---------------------------------------------------------------------------
+const pacingGate = createPacingGate();
+const accountCooldown = createAccountCooldown();
+
+function cooldownResponse(accountKey) {
+  const cold = accountCooldown.blocked(accountKey);
+  if (!cold) return null;
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: `AutoClaw: 请求冷却中，请 ${cold.retryAfterSeconds} 秒后再试（上游限流/风控冷却）`,
+        type: "rate_limit_error",
+        code: "account_cooldown",
+      },
+    }),
+    {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": String(cold.retryAfterSeconds) },
+    },
+  );
+}
+
+function noteUpstreamFailure(accountKey, res, kind) {
+  if (!accountKey || !res) return;
+  if (res.status === 429) {
+    accountCooldown.noteLimit(accountKey, res.headers);
+  } else if (kind === "risk") {
+    accountCooldown.noteRisk(accountKey);
+  }
+}
 
 const APP_ID = "100003";
 const APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5";
@@ -739,6 +776,7 @@ function refusalWords(text) {
     message = String(text ?? "").replace(/<[^>]*>/g, " ");
   }
   message = message.replace(/\s+/g, " ").trim();
+  message = redactText(message);
   if (message.length > REFUSAL_WORDS_MAX) message = message.slice(0, REFUSAL_WORDS_MAX) + "…";
   return { code, message };
 }
@@ -881,13 +919,79 @@ function oauthListenHost() {
 
 const VARIANTS = Object.fromEntries(["low", "high", "max"].map((effort) => [effort, { reasoningEffort: effort }]));
 
+// ---------------------------------------------------------------------------
+// 上下文与 tag 标准（fork 新增）
+// 真实 >= 1,000,000 一律写 1,000,000（前端显示 1M，不出现 1.0M/1.048M）；
+// < 1M 保留真实值并写 tag = Math.round(context/1000)+"K"；已有 tag 合并成
+// 「K · 原tag」且 ≤16 个 UTF-16 单元，按码点/代理对安全截断；未知不写 limit/tag。
+// ---------------------------------------------------------------------------
+const CONTEXT_NORMALIZED_LIMIT = 1_000_000;
+const MODEL_TAG_MAX_LENGTH = 16;
+
+function normalizeContextLimit(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  const c = Math.trunc(n);
+  return c >= CONTEXT_NORMALIZED_LIMIT ? CONTEXT_NORMALIZED_LIMIT : c;
+}
+
+function contextTagOf(context) {
+  return `${Math.round(Number(context) / 1000)}K`;
+}
+
+function truncateTag(text, maxLength, ellipsis = "") {
+  const value = String(text ?? "");
+  if (maxLength <= 0) return "";
+  if (value.length <= maxLength) return value;
+  const limit = maxLength - ellipsis.length;
+  if (limit <= 0) return ellipsis.slice(0, maxLength);
+  let out = "";
+  for (const char of value) {
+    if (out.length + char.length > limit) break;
+    out += char;
+  }
+  return `${out}${ellipsis}`;
+}
+
+function mergeModelTag(contextTag, existingTag) {
+  const context = String(contextTag ?? "").trim();
+  const base = String(existingTag ?? "").trim();
+  const clip = (value, maxLength) => truncateTag(value, maxLength, value.length > maxLength ? "…" : "");
+  if (!context) return clip(base, MODEL_TAG_MAX_LENGTH);
+  if (!base || base === context) return clip(context, MODEL_TAG_MAX_LENGTH);
+  const full = `${context} · ${base}`;
+  if (full.length <= MODEL_TAG_MAX_LENGTH) return full;
+  const prefix = `${context} · `;
+  const room = MODEL_TAG_MAX_LENGTH - prefix.length;
+  if (room <= 0) return clip(context, MODEL_TAG_MAX_LENGTH);
+  return `${prefix}${truncateTag(base, room, "…")}`;
+}
+
+/** tag 与 limit 由 context 派生（供静态表与实时目录共用）。 */
+function limitAndTagFor(context, output, existingTag) {
+  const normalized = normalizeContextLimit(context);
+  const out = Number(output);
+  const outPart = Number.isFinite(out) && out > 0 ? { output: Math.trunc(out) } : {};
+  let limit;
+  let tag;
+  if (normalized !== undefined) {
+    limit = { context: normalized, ...outPart };
+    const contextTag = normalized < CONTEXT_NORMALIZED_LIMIT ? contextTagOf(normalized) : "";
+    tag = mergeModelTag(contextTag, existingTag);
+  } else {
+    tag = mergeModelTag("", existingTag);
+  }
+  return { limit, tag: tag || undefined };
+}
+
 /** 模型清单：键 = magpie 里显示的 id；值里的 id = 上游接受的 routeModelId。 */
 function overseasModels() {
   // Live verified overseas catalog: zai_glm-5-turbo and tdpsk_deepseek-* are gone upstream (400 非法模型).
   return {
-    "zai_auto": { name: "GLM Auto (路由)", id: "zai_auto", limit: { context: 200000, output: 32000 }, reasoning: true, tool_call: true },
-    "zai_auto-fast": { name: "GLM Auto Fast", id: "zai_auto-fast", limit: { context: 200000, output: 32000 }, reasoning: true, tool_call: true },
+    "zai_auto": { name: "GLM Auto (路由)", id: "zai_auto", limit: { context: 200000, output: 32000 }, tag: "200K", reasoning: true, tool_call: true },
+    "zai_auto-fast": { name: "GLM Auto Fast", id: "zai_auto-fast", limit: { context: 200000, output: 32000 }, tag: "200K", reasoning: true, tool_call: true },
     "zaicoding_glm-5.3": { name: "GLM-5.3 Coding", id: "zaicoding_glm-5.3", limit: { context: 1000000, output: 131072 }, reasoning: true, tool_call: true },
+    "zai_glm-5.4": { name: "GLM-5.4", id: "zai_glm-5.4", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
     "zai_glm-5.3-flash": { name: "GLM-5.3 Flash", id: "zai_glm-5.3-flash", limit: { context: 1000000, output: 32000 }, reasoning: true, tool_call: true },
   };
 }
@@ -895,10 +999,11 @@ function overseasModels() {
 /** The CN live managed-model catalog, saved by AutoClaw 2.1.0. */
 function managedModels() {
   return {
-    "zai_auto": { name: "Auto", id: "zai_auto", limit: { context: 1048576, output: 393216 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zai_auto-fast": { name: "Auto-Fast", id: "zai_auto-fast", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zaicoding_glm-5.3": { name: "GLM-5.3", id: "zaicoding_glm-5.3", limit: { context: 1048576, output: 307200 }, reasoning: true, attachment: false, tool_call: true, variants: VARIANTS },
-    "zai_glm-5.3-flash": { name: "GLM-5.3-Flash", id: "zai_glm-5.3-flash", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_auto": { name: "Auto", id: "zai_auto", limit: { context: 1000000, output: 393216 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_auto-fast": { name: "Auto-Fast", id: "zai_auto-fast", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zaicoding_glm-5.3": { name: "GLM-5.3", id: "zaicoding_glm-5.3", limit: { context: 1000000, output: 307200 }, reasoning: true, attachment: false, tool_call: true, variants: VARIANTS },
+    "zai_glm-5.4": { name: "GLM-5.4", id: "zai_glm-5.4", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_glm-5.3-flash": { name: "GLM-5.3-Flash", id: "zai_glm-5.3-flash", limit: { context: 1000000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
   };
 }
 
@@ -1051,8 +1156,9 @@ function catalogRow(entry, providerId, given, template) {
   const bare = entry.bare === true;
   const reasoning = bare ? (known?.reasoning ?? false) : entry.reasoning;
   const image = bare ? (known?.attachment ?? false) : entry.image;
-  const context = entry.contextWindow ?? known?.limit?.context ?? base.limit?.context ?? 0;
+  const rawContext = entry.contextWindow ?? known?.limit?.context ?? base.limit?.context ?? 0;
   const output = entry.maxTokens ?? known?.limit?.output ?? (given ? base.limit?.output : undefined) ?? 0;
+  const { limit, tag } = limitAndTagFor(rawContext, output, known?.tag);
   const variants = entry.levels?.length
     ? Object.fromEntries(entry.levels.map((effort) => [effort, { reasoningEffort: effort }]))
     : known?.variants ?? (providerId === "autoclaw-cn" && reasoning ? VARIANTS : {});
@@ -1061,7 +1167,8 @@ function catalogRow(entry, providerId, given, template) {
     id: entry.id,
     providerID: base.providerID ?? providerId,
     name: entry.bare ? (known?.name ?? entry.id) : entry.name,
-    limit: { context, output },
+    ...(limit ? { limit } : {}),
+    ...(tag ? { tag } : {}),
     reasoning,
     tool_call: true,
     attachment: image,
@@ -1079,6 +1186,34 @@ function catalogRow(entry, providerId, given, template) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 实时目录行缓存（fork 新增）：TTL 10 分钟 + single-flight + 按账号哈希隔离。
+// 失败不缓存（保持上层静态表/上次值回退）。
+// ---------------------------------------------------------------------------
+const CATALOG_ROWS_TTL_MS = 10 * 60 * 1000;
+const CATALOG_ROWS_MAX = 64;
+const catalogRowsCache = new Map(); // key → { at, rows }
+const catalogFlights = new Map(); // key → Promise<rows|null>
+
+function catalogCacheKey(providerId, token) {
+  const h = createHash("sha256").update(token).digest("hex").slice(0, 16);
+  return `${providerId}|${h}`;
+}
+
+function catalogRowsRemember(key, rows) {
+  if (catalogRowsCache.size >= CATALOG_ROWS_MAX && !catalogRowsCache.has(key)) {
+    catalogRowsCache.delete(catalogRowsCache.keys().next().value);
+  }
+  catalogRowsCache.delete(key);
+  catalogRowsCache.set(key, { at: Date.now(), rows });
+}
+
+function clearCatalogCache() {
+  catalogFacts.clear();
+  catalogRowsCache.clear();
+  catalogFlights.clear();
+}
+
 /**
  * The account's model list from the managed gateway, as runtime rows, or
  * null when it can't be read or doesn't look like the official client's
@@ -1087,53 +1222,70 @@ function catalogRow(entry, providerId, given, template) {
 async function catalogModels(providerId, accessToken, given = {}, signal) {
   const token = bareToken(accessToken);
   if (!token) return null;
-  let res;
+  const cacheKey = catalogCacheKey(providerId, token);
+  const cached = catalogRowsCache.get(cacheKey);
+  if (cached && Date.now() - cached.at <= CATALOG_ROWS_TTL_MS) return cached.rows;
+  const flight = catalogFlights.get(cacheKey);
+  if (flight) return flight;
+  const run = (async () => {
+    let res;
+    try {
+      res = await fetch(catalogUrl(providerId), {
+        method: "GET",
+        headers: catalogHeaders(token, providerId),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+        redirect: "error",
+      });
+    } catch {
+      return null;
+    }
+    if (!res.ok) {
+      try { res.body?.cancel?.(); } catch {}
+      return null;
+    }
+    let body;
+    try {
+      const text = await res.text();
+      if (text.length > CATALOG_BYTES) return null;
+      body = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    const list = body && typeof body === "object" && !Array.isArray(body) ? body.models : undefined;
+    if (!Array.isArray(list) || list.length === 0 || list.length > CATALOG_MAX) return null;
+    const ctx = providerId === "autoclaw-cn"
+      ? { version: CN_CLIENT_VERSION, channel: "domestic" }
+      : { version: OFFICIAL_CLIENT_VERSION, channel: "overseas" };
+    const template = Object.values(given ?? {})[0];
+    const rows = {};
+    const facts = {};
+    for (const raw of list) {
+      const entry = catalogEntry(raw);
+      // The client drops the whole list when one entry is malformed.
+      if (!entry) return null;
+      if (rows[entry.id]) continue;
+      // Requests go out on OpenAI's chat completions; an Anthropic-wire model can't.
+      if (entry.api === "anthropic-messages") continue;
+      if (gatedOut(entry.gates, ctx)) continue;
+      rows[entry.id] = catalogRow(entry, providerId, given?.[entry.id], template);
+      facts[entry.id] = {
+        name: entry.name,
+        ...(entry.forbiddenNotice ? { forbiddenNotice: entry.forbiddenNotice } : {}),
+        ...(entry.resetHours ? { resetHours: entry.resetHours } : {}),
+      };
+    }
+    if (Object.keys(rows).length === 0) return null;
+    catalogFacts.set(providerId, { at: Date.now(), models: facts });
+    catalogFactsSave(providerId, facts);
+    catalogRowsRemember(cacheKey, rows);
+    return rows;
+  })();
+  catalogFlights.set(cacheKey, run);
   try {
-    res = await fetch(catalogUrl(providerId), {
-      method: "GET",
-      headers: catalogHeaders(token, providerId),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
-      redirect: "error",
-    });
-  } catch {
-    return null;
+    return await run;
+  } finally {
+    if (catalogFlights.get(cacheKey) === run) catalogFlights.delete(cacheKey);
   }
-  if (!res.ok) return null;
-  let body;
-  try {
-    const text = await res.text();
-    if (text.length > CATALOG_BYTES) return null;
-    body = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  const list = body && typeof body === "object" && !Array.isArray(body) ? body.models : undefined;
-  if (!Array.isArray(list) || list.length === 0 || list.length > CATALOG_MAX) return null;
-  const ctx = providerId === "autoclaw-cn"
-    ? { version: CN_CLIENT_VERSION, channel: "domestic" }
-    : { version: OFFICIAL_CLIENT_VERSION, channel: "overseas" };
-  const template = Object.values(given ?? {})[0];
-  const rows = {};
-  const facts = {};
-  for (const raw of list) {
-    const entry = catalogEntry(raw);
-    // The client drops the whole list when one entry is malformed.
-    if (!entry) return null;
-    if (rows[entry.id]) continue;
-    // Requests go out on OpenAI's chat completions; an Anthropic-wire model can't.
-    if (entry.api === "anthropic-messages") continue;
-    if (gatedOut(entry.gates, ctx)) continue;
-    rows[entry.id] = catalogRow(entry, providerId, given?.[entry.id], template);
-    facts[entry.id] = {
-      name: entry.name,
-      ...(entry.forbiddenNotice ? { forbiddenNotice: entry.forbiddenNotice } : {}),
-      ...(entry.resetHours ? { resetHours: entry.resetHours } : {}),
-    };
-  }
-  if (Object.keys(rows).length === 0) return null;
-  catalogFacts.set(providerId, { at: Date.now(), models: facts });
-  catalogFactsSave(providerId, facts);
-  return rows;
 }
 
 // providerId → { at, models: { id → { name, forbiddenNotice, resetHours } } }
@@ -1330,8 +1482,8 @@ async function callEnvelope(path, { method = "GET", body, base }) {
   if (!parsed || (parsed.code === undefined && response.status >= 400)) {
     const banned = bannedSaid(parsed);
     const err = new Error(banned
-      ? `AutoClaw: ${banned}`
-      : `AutoClaw ${path.split("?")[0]} non-envelope response (HTTP ${response.status}): ${text.slice(0, 200)}`);
+      ? `AutoClaw: ${redactText(banned)}`
+      : `AutoClaw ${path.split("?")[0]} non-envelope response (HTTP ${response.status}): ${redactText(text.slice(0, 200))}`);
     // 401/403 不论响应体形态都是登录失效（账号被封除外：那是账号，不是登录）
     if (response.status === 401 || response.status === 403) err.signIn = banned ? "kept" : "expired";
     throw err;
@@ -1910,6 +2062,7 @@ function replySaid(read, access) {
   out = out
     .replace(/\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]*/g, "…")
     .replace(/\b(bearer)\s+[^\s"',;）)]+/gi, "$1 …");
+  out = redactText(out);
   return out.length > SAID_MAX ? out.slice(0, SAID_MAX).trimEnd() + "…" : out;
 }
 
@@ -2301,9 +2454,10 @@ function signinAccountKey(providerId, auth) {
 /**
  * 签到配置合并：插件 options（plugins.json 的 options 字段）优先，
  * 其次配置文件 ~/.config/magpie/autoclaw.json（热读取，GUI 没有选项入口时的保底通道）：
- *   { "signin": true, "signinHour": null, "signinOnUsage": false }
- * 两处都没有 → signin=true、signinOnUsage=false（自动补签默认关：
- * 签到交给 magpie 原生 checkin 开关；旧版宿主/需要旧行为时显式开 signinOnUsage）。
+ *   { "signin": false, "signinHour": null, "signinOnUsage": false }
+ * 两处都没有 → signin=false、signinOnUsage=false（fork 起自动补签默认关：
+ * 风控标准要求自动签到类开关默认关闭；签到交给 magpie 原生 checkin 开关；
+ * 需要旧行为时显式开 signin 与 signinOnUsage）。
  */
 function signinConfig(options) {
   let fileCfg = {};
@@ -2313,8 +2467,8 @@ function signinConfig(options) {
   } catch { /* 无文件/解析失败 → 用默认 */ }
   const merged = { ...fileCfg, ...(options ?? {}) };
   return {
-    signin: merged.signin !== false,               // 自动补签总开关（默认开）
-    signinOnUsage: merged.signinOnUsage === true,  // usage/refresh 链路自动补签（默认关，见上）
+    signin: merged.signin === true,                // 自动补签总开关（默认关）
+    signinOnUsage: merged.signinOnUsage === true,  // usage/refresh 链路自动补签（默认关）
     signinHour: typeof merged.signinHour === "number" ? merged.signinHour : null,
   };
 }
@@ -2333,6 +2487,10 @@ async function maybeSignin(accessToken, host, options, reason, accountKey) {
   if (lastOk === dayStamp) return; // 今天（北京）已成功
   const r = await dailySignin(accessToken, host);
   if (r && (r.success || r.already_completed)) {
+    if (signinTriedLocal.size >= 1000) {
+      const first = signinTriedLocal.keys().next().value;
+      signinTriedLocal.delete(first);
+    }
     signinTriedLocal.set(dayKey, dayStamp);
   }
 }
@@ -2536,7 +2694,7 @@ async function saveRenewal(client, id, body) {
     }
   }
   try {
-    await client.app?.log?.({ body: { service: id, level: "error", message: `saving the renewed AutoClaw sign-in: ${why?.message ?? why}; tried again at its next use` } });
+    await client.app?.log?.({ body: { service: id, level: "error", message: `saving the renewed AutoClaw sign-in: ${redactText(String(why?.message ?? why))}; tried again at its next use` } });
   } catch { /* 没有日志通道 */ }
   return false;
 }
@@ -2763,6 +2921,11 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           async fetch(input, init) {
             // 写回失败的续期：存储仍是它花掉的 RT 时再写一次
             if (hasUnsaved(providerId)) await saveUnsaved(client, providerId, await getAuth().catch(() => undefined));
+            // 冷却期内本地 429，不发上游
+            const cold = cooldownResponse(accountKey);
+            if (cold) return cold;
+            const release = await pacingGate.acquire(accountKey, init?.signal);
+            try {
             if (providerId !== "autoclaw-cn") {
               const headers = new Headers(init?.headers);
               // magpie's own hint headers (x-magpie-*) are for the plugin, never the vendor
@@ -2792,11 +2955,19 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
 
               const tryFetch = (host) =>
                 fetch(`${host}${CHAT_PATH}`, { ...init, headers, body: nextBody, signal: init?.signal });
+              // 2xx 回显归一为请求的公开模型 id；错误响应原样走 explained。
+              const served = async (res, body, model) => {
+                const out = await explained(res, body, providerId, options);
+                if (!out.ok) return out;
+                accountCooldown.clear(accountKey);
+                return normalizeServedModelResponse(out, model);
+              };
 
               const res1 = await tryFetch(hosts[0]);
               if (res1.status !== 401 && res1.status !== 403) {
                 if (res1.ok) modelQuotaNote(accountKey, routeModel, "ok");
-                return explained(res1, nextBody, providerId, options);
+                else noteUpstreamFailure(accountKey, res1, "risk");
+                return served(res1, nextBody, routeModel);
               }
               // a spent quota or a ban is the account's on every host: not asked again
               const spent1 = await refusedNotSignIn(res1, ctx);
@@ -2813,6 +2984,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
                 try { res2.body?.cancel?.(); } catch {}
                 const holds = await signInHolds(accessToken, credits);
                 if (holds === true) {
+                  accountCooldown.noteRisk(accountKey);
                   return new Response(JSON.stringify({ error: {
                     message: "AutoClaw: forbidden — 上游拒绝了当前客户端指纹，登录仍然有效",
                     type: "permission_error",
@@ -2847,7 +3019,8 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
                 });
               }
               if (res2.ok) modelQuotaNote(accountKey, routeModel, "ok");
-              return explained(res2, nextBody, providerId, options);
+              else noteUpstreamFailure(accountKey, res2, "risk");
+              return served(res2, nextBody, routeModel);
             }
 
             // The CN managed gateway is the AutoClaw 2.1.0 account-points
@@ -2863,7 +3036,11 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             });
             if (res.status !== 401 && res.status !== 403) {
               if (res.ok) modelQuotaNote(accountKey, model, "ok");
-              return explained(res, sentBody, providerId, options);
+              else noteUpstreamFailure(accountKey, res, "risk");
+              const out = await explained(res, sentBody, providerId, options);
+              if (!out.ok) return out;
+              accountCooldown.clear(accountKey);
+              return normalizeServedModelResponse(out, model);
             }
             const spent = await refusedNotSignIn(res, { accountKey, model, providerId });
             if (spent) return spent;
@@ -2873,6 +3050,9 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               status: 401,
               headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" },
             });
+            } finally {
+              release();
+            }
           },
         };
       },
@@ -3309,6 +3489,8 @@ async function startLocalOAuth(vendor, openFn) {
     // /open-auth 从上游授权页地址里读出的 state；回调必须原样带回（防 login CSRF）
     expectedOauthState: null,
     error: null,
+    // 自动滑块期间 / 自动完成后，headless 页关闭时的 beacon 不算用户取消
+    ignorePageClose: false,
   };
   const waiters = [];
   const notify = () => { while (waiters.length) waiters.shift()(); };
@@ -3323,6 +3505,23 @@ async function startLocalOAuth(vendor, openFn) {
     const cleanup = () => { clearTimeout(timer); const i = waiters.indexOf(w); if (i >= 0) waiters.splice(i, 1); };
     waiters.push(w);
     check();
+  });
+  const waitForReceipt = (timeoutMs) => new Promise((resolve) => {
+    if (state.captchaReceipt) { resolve(true); return; }
+    let timer;
+    const w = () => {
+      if (!state.captchaReceipt) return;
+      clearTimeout(timer);
+      const i = waiters.indexOf(w);
+      if (i >= 0) waiters.splice(i, 1);
+      resolve(true);
+    };
+    timer = setTimeout(() => {
+      const i = waiters.indexOf(w);
+      if (i >= 0) waiters.splice(i, 1);
+      resolve(false);
+    }, timeoutMs);
+    waiters.push(w);
   });
 
   // 官方 TokenServer 端口池（OAuth client 注册的回调白名单端口）。
@@ -3409,37 +3608,37 @@ async function startLocalOAuth(vendor, openFn) {
       return;
     }
 
-    if (url.pathname === "/open-auth" && req.method === "POST") {
-      (async () => {
-        // ⚠️ redirect_uri 必须是官方 client 注册过的白名单形态：
-        // http://localhost:<port>/auth/callback-<vendor>（host=localhost、固定路径、
-        // 端口为官方 TokenServer 端口池之一），随机端口/自定路径会被
-        // {"detail":"Redirect URI not registered for this client"} 拒绝。
-        const redirectUri = `http://localhost:${fixedPort}/auth/callback-${vendor}`;
-        const bodyObj = { source_id: PRODUCT, device_id: deviceId, navigate_uri: redirectUri };
-        if (state.captchaReceipt) bodyObj.ali_captcha_verify_param = state.captchaReceipt;
-        const r = await callEnvelope(`/userapi/overseasv1/${vendor}-oauth-url`, {
-          method: "POST", body: JSON.stringify(bodyObj), base: GLOBAL_HOST,
-        });
-        if (r.code !== 0 || !r.data) {
-          send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${r.msg ?? `code ${r.code}`}` }));
-          return;
-        }
-        const authorizeUrl = String(r.data.oauth_url ?? r.data.url ?? r.data.login_url ?? r.data.auth_url ?? r.data.verify_url ?? "");
-        if (!authorizeUrl) {
-          send(200, "application/json", JSON.stringify({ error: "上游未返回授权页地址" }));
-          return;
-        }
-        // 记下上游放进授权页的 state：回调必须原样带回，否则拒收（防伪造回调劫持登录）
-        let handedOutState = "";
-        try { handedOutState = new URL(authorizeUrl).searchParams.get("state") ?? ""; } catch { /* 非法地址按缺 state 处理 */ }
-        if (!handedOutState) {
-          send(200, "application/json", JSON.stringify({ error: "上游授权页地址缺少 state 参数，已取消登录（回调校验必需）" }));
-          return;
-        }
-        state.expectedOauthState = handedOutState;
-        send(200, "application/json", JSON.stringify({ url: authorizeUrl }));
-      })().catch((e) => send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${e?.message ?? e}` })));
+  // 用已收到的滑块回执调上游拿授权页地址；同时记下上游放进授权页的 state
+  // （回调必须原样带回，防 login CSRF）。供 /open-auth 与自动验证两条路复用。
+  const openAuth = async () => {
+    // ⚠️ redirect_uri 必须是官方 client 注册过的白名单形态：
+    // http://localhost:<port>/auth/callback-<vendor>（host=localhost、固定路径、
+    // 端口为官方 TokenServer 端口池之一），随机端口/自定路径会被
+    // {"detail":"Redirect URI not registered for this client"} 拒绝。
+    const redirectUri = `http://localhost:${fixedPort}/auth/callback-${vendor}`;
+    const bodyObj = { source_id: PRODUCT, device_id: deviceId, navigate_uri: redirectUri };
+    if (state.captchaReceipt) bodyObj.ali_captcha_verify_param = state.captchaReceipt;
+    const r = await callEnvelope(`/userapi/overseasv1/${vendor}-oauth-url`, {
+      method: "POST", body: JSON.stringify(bodyObj), base: GLOBAL_HOST,
+    });
+    if (r.code !== 0 || !r.data) {
+      return { error: `获取授权页失败: ${r.msg ?? `code ${r.code}`}`, code: r.code };
+    }
+    const authorizeUrl = String(r.data.oauth_url ?? r.data.url ?? r.data.login_url ?? r.data.auth_url ?? r.data.verify_url ?? "");
+    if (!authorizeUrl) return { error: "上游未返回授权页地址" };
+    let handedOutState = "";
+    try { handedOutState = new URL(authorizeUrl).searchParams.get("state") ?? ""; } catch { /* 非法地址按缺 state 处理 */ }
+    if (!handedOutState) {
+      return { error: "上游授权页地址缺少 state 参数，已取消登录（回调校验必需）" };
+    }
+    state.expectedOauthState = handedOutState;
+    return { url: authorizeUrl };
+  };
+
+  if (url.pathname === "/open-auth" && req.method === "POST") {
+      openAuth()
+        .then((r) => send(200, "application/json", JSON.stringify(r)))
+        .catch((e) => send(200, "application/json", JSON.stringify({ error: `获取授权页失败: ${e?.message ?? e}` })));
       return;
     }
 
@@ -3467,8 +3666,11 @@ async function startLocalOAuth(vendor, openFn) {
 
     if (url.pathname === "/abort" && req.method === "POST") {
       readBody().then((j) => {
-        state.error = String(j.reason ?? "用户取消");
-        notify();
+        // 自动滑块用的隐藏页关闭时也会发 beacon；那时不是用户取消，忽略。
+        if (!state.ignorePageClose) {
+          state.error = String(j.reason ?? "用户取消");
+          notify();
+        }
         send(200, "application/json", JSON.stringify({ ok: true }));
       });
       return;
@@ -3504,9 +3706,84 @@ async function startLocalOAuth(vendor, openFn) {
   const sessionTimer = setTimeout(closeServer, OAUTH_SESSION_TIMEOUT_MS);
   sessionTimer.unref?.();
 
+  const guideUrl = `http://127.0.0.1:${fixedPort}/${keyed}`;
+
+  // 自动滑块：服务端直接问上游这次登录要不要验证码；要的话用隐藏 headless
+  // 浏览器在本地引导页上自己拖完，拿到回执后立刻换授权页地址返回给宿主。
+  // 任何一步不成都回退到引导页（用户手动完成），不抛异常。
+  const autoCaptchaOn = () => (process.env.AUTOCLAW_AUTO_CAPTCHA ?? "") !== "0";
+  const captchaEnabledUpstream = async () => {
+    try {
+      const r = await callEnvelope("/userapi/overseasv1/oauth-captcha-config", { method: "POST", body: "{}", base: GLOBAL_HOST });
+      return r.code === 0 && r.data?.enabled === true;
+    } catch {
+      return false;
+    }
+  };
+  let autoTried = false;
+  const autoAuthorize = async () => {
+    autoTried = true;
+    const enabled = await captchaEnabledUpstream();
+    if (!enabled) return null;
+    state.ignorePageClose = true;
+    let minted;
+    try {
+      minted = await mintGuideCaptcha({
+        guideUrl,
+        timeoutMs: 60_000,
+        onLog: (line) => { try { process.stderr.write(`${redactText(line)}\n`); } catch {} },
+      });
+    } finally {
+      // 隐藏页关闭后的 beacon 到达前先保持忽略，稍后再恢复手动取消语义
+      setTimeout(() => { state.ignorePageClose = false; }, 8_000).unref?.();
+    }
+    if (!minted?.ok || !minted.receipt) return { failed: minted?.reason || "captcha_failed" };
+    // 页面自己的回调也会 POST /captcha；以 state 里得到的回执为准，等它落定
+    if (!state.captchaReceipt) {
+      state.captchaReceipt = minted.receipt;
+      notify();
+    }
+    const opened = await openAuth();
+    if (opened?.url) return { url: opened.url };
+    return { failed: opened?.error || "oauth_url_failed" };
+  };
+
+  if (autoCaptchaOn()) {
+    const auto = await autoAuthorize().catch(() => null);
+    if (auto?.url) {
+      return {
+        url: auto.url,
+        instructions: "已完成安全验证，请在打开的页面登录授权，完成后自动返回 magpie。",
+        method: "auto",
+        async callback() {
+          const redirectUri = `http://localhost:${fixedPort}/auth/callback-${vendor}`;
+          try {
+            const code = await waitFor(5 * 60 * 1000, "浏览器登录");
+            const res = await callEnvelope(`/userapi/overseasv1/${vendor}-oauth-login`, {
+              method: "POST",
+              body: JSON.stringify({ source_id: PRODUCT, device_id: deviceId, code, state: state.oauthState, navigate_uri: redirectUri }),
+              base: GLOBAL_HOST,
+            });
+            if (res.code !== 0 || !res.data?.access_token) {
+              return { type: "failed", error: `登录失败: ${res.msg ?? `code ${res.code}`}` };
+            }
+            const t = tokenFields(res.data);
+            const profile = await fetchUserProfile(t.access, GLOBAL_HOST, deviceId);
+            const displayName = accountDisplayName(profile, `${vendor} 账号`);
+            return { type: "success", ...t, accountId: displayName, email: displayName, uid: nonEmptyString(res.data.user_id) ?? undefined };
+          } finally {
+            sessionDone = true;
+            closeServer();
+          }
+        },
+      };
+    }
+  }
+
+  const autoNote = autoTried ? "（自动安全验证未通过，请在本页手动完成滑块后继续）" : "";
   return {
-    url: `http://127.0.0.1:${fixedPort}/${keyed}`, // The host opens this only after listen succeeds.
-    instructions: `本地登录页已就绪（未自动打开时手动访问 http://127.0.0.1:${fixedPort}/${keyed} ）：请完成滑块验证并登录授权，完成后自动返回 magpie。`,
+    url: guideUrl, // The host opens this only after listen succeeds.
+    instructions: `本地登录页已就绪（未自动打开时手动访问 ${guideUrl} ）：请完成滑块验证并登录授权，完成后自动返回 magpie。${autoNote}`,
     method: "auto",
     async callback() {
       const port = await serverReady;
@@ -3703,6 +3980,12 @@ export const _internal = {
   catalogQuotaFacts, catalogFactsOf, noticeResetSeconds, beijingClock,
   modelQuotaRead, modelQuotaNote, modelQuotaBlocked, modelQuotaWindows, modelQuotaHoldMs, modelQuotaHoldUntil,
   clearModelQuota: () => { modelQuotaMemo.clear(); catalogFacts.clear(); },
+  clearCatalogCache, catalogCacheKey, CATALOG_ROWS_TTL_MS,
+  CONTEXT_NORMALIZED_LIMIT, MODEL_TAG_MAX_LENGTH, normalizeContextLimit, contextTagOf, mergeModelTag, limitAndTagFor, catalogRow,
+  normalizeServedModelResponse, redactText, pacingGate, accountCooldown, createPacingGate, createAccountCooldown,
+  resetTrafficGuards: () => { pacingGate.reset(); accountCooldown.reset(); },
+  mintGuideCaptcha,
+  captchaAuto: { mintGuideCaptcha, humanDragSteps, findBrowser },
   platformTm, setOfficialChatHeaders, conversationSessionId, stainlessOs, stainlessArch, md5Hex, jwtClaim, tokenFields, codeValue, bizHeaders, bareToken, newDeviceId,
   dailySignin, signinStatus, maybeSignin, signinAccountKey, signinConfig, checkinOutcome, refreshTokens,
   checkinCard, mergeCheckin, checkinHeaders, checkinCardHosts, zworkUserAgent, CHECKIN_CARD_PATH, CHECKIN_CLAIM_PATH,

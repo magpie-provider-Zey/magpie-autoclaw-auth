@@ -1,0 +1,9 @@
+{
+  "package": "@magpie-community/opencode-autoclaw-auth",
+  "name": "AutoClaw (Zhipu)",
+  "providers": ["autoclaw", "autoclaw-cn"],
+  "summary": {
+    "en": "AutoClaw (Zhipu) for magpie: overseas web OAuth (Google / z.ai) with automatic slider verification and CN phone sign-in, live model catalog with 1M/K context limits, credits, per-model quota and daily check-in.",
+    "zh": "AutoClaw（智谱）供应商：国际版网页 OAuth（Google / z.ai，滑块自动完成）与国内手机号登录，实时模型目录与 1M/K 上下文规则，积分余额、按模型额度与每日签到。"
+  }
+}
