@@ -142,10 +142,21 @@ if (typeof I.normalizeServedModelResponse !== "function") fail("缺 normalizeSer
 if (typeof I.redactText !== "function") fail("缺 redactText")
 if (typeof I.mintGuideCaptcha !== "function" || typeof I.captchaAuto?.humanDragSteps !== "function") fail("缺 captchaAuto")
 if (typeof I.catalogModels !== "function" || typeof I.catalogRow !== "function") fail("缺 catalogModels/catalogRow")
+for (const fn of ["bannedNote", "bannedBlocked", "bannedUntil", "bannedClear", "bannedUserMessage", "bannedChatResponse", "bannedError"]) {
+  if (typeof I[fn] !== "function") fail(`缺停用记录函数 ${fn}`)
+}
+if (!(I.BANNED_HOLD_MS > 0)) fail("BANNED_HOLD_MS 必须为正")
+const banMsg = I.bannedUserMessage({ said: "您在使用过程中多次违规，账号已被停用。" })
+if (!banMsg.includes("账号已停用") || banMsg.includes("请重新登录")) fail(`停用文案不对：${banMsg}`)
+const errCodes = read("ERROR-CODES.md")
+for (const word of ["account_banned", "账号已停用", "banned"]) if (!errCodes.includes(word)) fail(`ERROR-CODES.md 缺 ${word}`)
+for (const rel of ["docs/protocol.md", "README.md", "README.en.md", "AGENTS.md"]) {
+  if (!read(rel).includes("banned")) fail(`${rel} 未记停用记录（banned）`)
+}
 
 // markers in source
 const indexText = read("index.mjs")
-for (const marker of ["normalizeServedModelResponse", "createPacingGate", "createAccountCooldown", "mintGuideCaptcha", "CATALOG_ROWS_TTL_MS", "CONTEXT_NORMALIZED_LIMIT"]) {
+for (const marker of ["normalizeServedModelResponse", "createPacingGate", "createAccountCooldown", "mintGuideCaptcha", "CATALOG_ROWS_TTL_MS", "CONTEXT_NORMALIZED_LIMIT", "bannedNote", "bannedBlocked", "bannedClear", "account_banned", 'Symbol.for("magpie.fellBack")']) {
   if (!indexText.includes(marker)) fail(`index.mjs 缺标记 ${marker}`)
 }
 

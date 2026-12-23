@@ -83,7 +83,8 @@ magpie provider test autoclaw glm-auto
 
 - Overseas slider is completed automatically by the local headless browser; drag failures retry, then fall back to the manual guide page.
 - Per-account pacing: at least 250 ms between request starts (±30% jitter), at most 2 in-flight requests per account.
-- Local cooldown: upstream 429 uses `Retry-After` / `x-ratelimit-reset*` (default 60 s, cap 30 min); 403 fingerprint refusal and bans back off exponentially (30 s doubling, cap 10 min; other 4xx/5xx do not count); any 2xx clears it. During cooldown the plugin answers `429 account_cooldown` with `Retry-After` without calling upstream.
+- Local cooldown: upstream 429 uses `Retry-After` / `x-ratelimit-reset*` (default 60 s, cap 30 min); 403 fingerprint refusal backs off exponentially (30 s doubling, cap 10 min; other 4xx/5xx do not count); any 2xx clears it. During cooldown the plugin answers `429 account_cooldown` with `Retry-After` without calling upstream.
+- Banned accounts: once any route returns the vendor's ban words (e.g. 账号已被停用), the plugin records it under the `banned` node of `autoclaw-usage.json` (no tokens); for 6 hours chat, catalog, refresh and check-in short-circuit locally (403 kept, `account_banned`), usage no longer says to sign in again, and any 2xx clears the record.
 - Per-model quota exhaustion (403 `810000`) is recorded only for the requested model.
 - Auto check-in is off by default; error text and logs are redacted (`redactText`).
 
@@ -107,7 +108,7 @@ magpie provider test autoclaw glm-auto
 
 See [ERROR-CODES.md](ERROR-CODES.md). Summary:
 - 401: sign-in expired (`X-Magpie-Sign-In: expired`).
-- 403 banned (410004) or fingerprint refusal with a valid sign-in: sign-in kept (`X-Magpie-Sign-In: kept`), bans and fingerprint refusals both back off.
+- 403 banned (410004 etc.) or fingerprint refusal with a valid sign-in: sign-in kept (`X-Magpie-Sign-In: kept`); bans hold for 6 hours locally (see above), fingerprint refusals back off.
 - 403 `810000` quota exhausted becomes a synthetic 429 for the requested model only.
 - 406: redacted hint with request-shape summary.
 - Cooldown: `429 account_cooldown` with `Retry-After`.

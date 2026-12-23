@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 0.2.47-local.20261223-r3 — 2026-12-23 停用账号提示与本地短路
+
+- 停用记录：任一出口看到上游停用原话（refresh 信封 message「您在使用过程中多次违规，账号已被停用…」、聊天 401/403、积分 401/403/410000、签到卡片 410004 等）就在 `autoclaw-usage.json` 的 `banned` 节点按账号键记 `{ at, until, said, providerId }`（脱敏原话，不存令牌；`bannedNote/bannedBlocked/bannedUntil/bannedClear`）。6 小时（`BANNED_HOLD_MS`）有效，跨宿主进程按 `at` 较大者合并；任一真实 2xx 写 `{ cleared: true, until: 0 }` 墓碑清除（无记录不写盘）；超过保留期（6h15m）自动清行。
+- 本地短路：有效期内 `loader.fetch` 直接回 403 kept（`error.code: "account_banned"`，文案 `AutoClaw: 账号已停用（原话）— 上游封禁，重新登录无效；可在 AutoClaw 官方申诉`），先于 429 冷却与 401 expired；`refreshShared/refreshTokens/auth.refresh` 不打上游直接抛同文案 kept 错误；`catalogModels` 不发请求、`provider.models` 回退表挂 `Symbol.for("magpie.fellBack")/("magpie.fellBackWhy")` 说明停用；`checkin` 直接抛同文案。
+- 检测扩面：`accountRefusal` 记录并统一文案；`signInHolds` 读钱包 401/403 正文里的停用原话；`walletRead` 的 410000 也读停用原话；`taskList/signinStatus/checkinCall/checkinCard/dailySignin` 的停用响应记下并统一抛出；`usage` 有停用记录时 410000 不再说「请重新登录」。无停用记录的 410000 仍是原文案。
+- 并发：`usageStateSave` 写前强制重读磁盘再合并，避开 Windows 时间戳粒度导致另一进程刚写的行（含停用记录）被旧内存态覆盖。
+- 文档与检查：ERROR-CODES、docs/protocol.md、README/README.en、AGENTS 同步；`scripts/check.mjs` 增停用函数与文档断言。
+
+验证：`node --test` 69/69；`node scripts/check.mjs` CHECK_OK；`node scripts/doctor.mjs` ok。
+
+未验证：3426 实机（重载后另跑）；归档 `tests/upstream/index.upstream.mjs` 的英文精确断言与本版中文统一文案不再逐字一致（归档不运行、不改）。
+
 ## 0.2.47-local.20261223-r2 — 2026-12-23 模型名按标准对齐
 
 按模型命名标准（先看指纹、公开 id 去厂商前缀、显示名含公开 id 字母数字串）改名：

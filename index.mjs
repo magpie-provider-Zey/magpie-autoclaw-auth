@@ -33,8 +33,16 @@ import { mintGuideCaptcha, humanDragSteps, findBrowser } from "./captcha-auto.mj
 // ---------------------------------------------------------------------------
 const pacingGate = createPacingGate();
 const accountCooldown = createAccountCooldown();
+// Host-read marks on a provider.models fallback table (the same symbols our
+// other repos use: lobsterai, design, musicbuddy): the host shows the why.
+const FELL_BACK = Symbol.for("magpie.fellBack");
+const FELL_BACK_WHY = Symbol.for("magpie.fellBackWhy");
 
 function cooldownResponse(accountKey) {
+  // A recorded ban is not a rate limit: answer with it before any cooldown,
+  // so neither 429 cooldown nor the expired sign-in hides why the account is out.
+  const ban = bannedBlocked(accountKey);
+  if (ban) return bannedChatResponse(ban);
   const cold = accountCooldown.blocked(accountKey);
   if (!cold) return null;
   return new Response(
@@ -59,9 +67,9 @@ function noteUpstreamFailure(accountKey, res) {
   if (res.status === 429) accountCooldown.noteLimit(accountKey, res.headers);
 }
 
-/** 403 ban (accountRefusal) is a risk signal for this account. */
+/** 403 ban (accountRefusal) is a risk signal for this account; a banned account is held by the ban record instead. */
 function noteRefusalCooldown(accountKey, refusal) {
-  if (accountKey && refusal && refusal.status === 403) accountCooldown.noteRisk(accountKey);
+  if (accountKey && refusal && refusal.status === 403 && !refusal.bannedResponse) accountCooldown.noteRisk(accountKey);
 }
 
 const APP_ID = "100003";
@@ -441,7 +449,7 @@ function bannedText(text) {
 }
 
 /** accountRefusal is a 401/403 chat answer read as the account refused (banned), or null when it isn't one. */
-async function accountRefusal(res) {
+async function accountRefusal(res, ctx) {
   if (res.status !== 401 && res.status !== 403) return null;
   const text = await res.clone().text().catch(() => "");
   const message = bannedText(text);
@@ -449,10 +457,13 @@ async function accountRefusal(res) {
   let code = null;
   try { code = said(JSON.parse(text)).code; } catch {}
   try { res.body?.cancel?.(); } catch {}
-  return new Response(JSON.stringify({ error: { message: `AutoClaw: ${message}`, type: "permission_error", code } }), {
+  const row = noteBan(ctx, message);
+  const out = new Response(JSON.stringify({ error: { message: bannedUserMessage(row ?? { said: message }), type: "permission_error", code } }), {
     status: 403,
     headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" },
   });
+  out.bannedResponse = true;
+  return out;
 }
 
 /**
@@ -481,7 +492,7 @@ async function fingerprintRefusal(res) {
 
 /** refusedNotSignIn is a 401/403 that is the account's (quota or ban), not its sign-in, or null. */
 async function refusedNotSignIn(res, ctx) {
-  return (await quotaRefusal(res, ctx)) ?? (await accountRefusal(res));
+  return (await quotaRefusal(res, ctx)) ?? (await accountRefusal(res, ctx));
 }
 
 // ---------------------------------------------------------------------------
@@ -602,7 +613,130 @@ function modelQuotaSyncFromDisk() {
       const held = catalogFacts.get(pid);
       if (Number.isFinite(at) && (!held || at > held.at)) catalogFacts.set(pid, { at, models: entry.models });
     }
+    // 停用记录同理，按数字 at 取新：墓碑（until 0）也是更新的事实。
+    st.banned ??= {};
+    for (const [k, v] of Object.entries(disk.banned ?? {})) {
+      if (!v || typeof v !== "object") continue;
+      const mineAt = Number(st.banned[k]?.at ?? NaN);
+      const diskAt = Number(v.at ?? NaN);
+      if (!(k in st.banned) || (Number.isFinite(diskAt) && (!Number.isFinite(mineAt) || diskAt > mineAt))) st.banned[k] = v;
+    }
   } catch { /* 读不到就用内存里那份，绝不影响对话 */ }
+}
+
+// ---------------------------------------------------------------------------
+// 停用/封禁账号记录（本地短路）
+// ---------------------------------------------------------------------------
+//
+// 上游对一个被停用的账号，各条路由的说法不一样：refresh 的信封 message 是
+// 「您在使用过程中多次违规，账号已被停用…」，聊天 host 可能只回 401/403 或
+// 410000「用户未登录，请重新登录」，积分接口是 410000。只按原话分类的话，
+// 同一个号在对话里被说成「登录已失效」、在额度里被说成「请重新登录」，
+// 而重新登录改变不了停用；宿主还会每 40–90 秒拿 refresh token 去问一次。
+//
+// 所以：一旦任一出口看到停用原话（bannedSaid/bannedText 命中），就在
+// usageState.banned 里按账号键记一笔（同一个 autoclaw-usage.json，0600，
+// 不存令牌，只存账号键、providerId、脱敏后的原话、at/until epoch ms）。
+// 记录有效期间（BANNED_HOLD_MS，6 小时）：
+//   · loader.fetch 直接回 403 kept 的停用响应，不打上游，也不再被 429 冷却
+//     或 401 expired 盖住；catalogModels 返 null（回退表），refresh 直接抛
+//     signIn:"kept" 的停用错误，checkin 直接抛同样错误；
+//   · usage 不再把 410000 说成「请重新登录」，改说停用原话；
+//   · 任一出口拿到真实 2xx 即写墓碑清除（bannedClear），下次照常探测。
+// 到期后放一次真实请求：仍停用就重新记，已恢复（申诉成功/重新登录）就清掉。
+// 这是「缓存的事实」，不是配置项：不设 options，也不进 GUI。
+const BANNED_HOLD_MS = 6 * 3600 * 1000;
+const BANNED_RECORD_KEEP_MS = BANNED_HOLD_MS + 15 * 60 * 1000;
+const BANNED_KEEP_MAX = 300;
+
+/** 脱敏并截断的上游原话（供记录与文案复用）。 */
+function banWords(vendorWords) {
+  return redactText(String(vendorWords ?? "").trim()).slice(0, BANNED_KEEP_MAX);
+}
+
+/**
+ * 统一给人看的停用文案。故意不说「请重新登录」：重新登录同一个停用账号
+ * 换不出新结果；原话里带「账号已被停用…可申请解除封禁」时照原样附上。
+ */
+function bannedUserMessage(row) {
+  const words = banWords(row?.said);
+  const tail = "上游封禁，重新登录无效；可在 AutoClaw 官方申诉";
+  return words ? `AutoClaw: 账号已停用（${words}）— ${tail}` : `AutoClaw: 账号已停用 — ${tail}`;
+}
+
+/** 本地合成 403：登录态保留（X-Magpie-Sign-In: kept），机器 code 固定 account_banned。 */
+function bannedChatResponse(row) {
+  return new Response(JSON.stringify({ error: { message: bannedUserMessage(row), type: "permission_error", code: "account_banned" } }), {
+    status: 403,
+    headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" },
+  });
+}
+
+/** 从已抛错误里取上游原话（e.words 优先，其次剥掉 "AutoClaw: " 前缀）。 */
+function bannedWordsOfError(e) {
+  if (e?.words) return banWords(e.words);
+  return banWords(String(e?.message ?? "").replace(/^AutoClaw:\s*/, ""));
+}
+
+/** 记一笔停用；空账号键不记。{ now, holdMs } 只为离线测试注入。 */
+function bannedNote(accountKey, providerId, vendorWords, { now = Date.now(), holdMs = BANNED_HOLD_MS } = {}) {
+  if (!accountKey) return null;
+  modelQuotaSyncFromDisk();
+  const st = usageStateLoad();
+  st.banned ??= {};
+  const row = {
+    at: now,
+    until: now + Math.max(0, Number(holdMs) || 0),
+    said: banWords(vendorWords),
+    providerId: providerId || "",
+  };
+  st.banned[accountKey] = row;
+  usageStateSave();
+  return row;
+}
+
+/** noteBan 是给各检测出口用的小包装：ctx 带 accountKey 才记，返回记录行。 */
+function noteBan(ctx, vendorWords) {
+  if (!ctx?.accountKey) return null;
+  return bannedNote(ctx.accountKey, ctx.providerId ?? "", vendorWords);
+}
+
+/** 这个账号此刻是否有有效的停用记录：有就返回该行 { at, until, said, providerId }，否则 null。 */
+function bannedBlocked(accountKey, now = Date.now()) {
+  if (!accountKey) return null;
+  modelQuotaSyncFromDisk();
+  const row = usageStateLoad().banned?.[accountKey];
+  if (!row || typeof row !== "object") return null;
+  const until = Number(row.until || 0);
+  return until > now ? row : null;
+}
+
+/** 停用记录到期时刻（epoch ms），没有有效记录为 0。 */
+function bannedUntil(accountKey, now = Date.now()) {
+  const row = bannedBlocked(accountKey, now);
+  return row ? Number(row.until) : 0;
+}
+
+/**
+ * 清除停用记录：写一条 until=0 的墓碑（不是删键）。两个宿主进程可能各有一份
+ * 内存态，墓碑按 at 较大者合并，旧进程写回旧行时不会把清除顶掉。
+ * 没有记录或已是墓碑时直接返回，不写盘——2xx 成功是热路径，不能每次都重写文件。
+ */
+function bannedClear(accountKey, { now = Date.now() } = {}) {
+  if (!accountKey) return false;
+  modelQuotaSyncFromDisk();
+  const st = usageStateLoad();
+  const prev = st.banned?.[accountKey];
+  if (!prev || prev.cleared === true) return false;
+  st.banned ??= {};
+  st.banned[accountKey] = { at: now, until: 0, cleared: true, said: "", providerId: "" };
+  usageStateSave();
+  return true;
+}
+
+/** 停用短路时的统一错误（refresh / checkin 抛它）：signIn 保留登录态。 */
+function bannedError(row) {
+  return Object.assign(new Error(bannedUserMessage(row)), { banned: true, signIn: "kept", words: banWords(row?.said) });
 }
 
 /** 上游说这个模型的免费额度用完了：记时刻与官方原话，恢复时刻只在官方给了周期时才写。 */
@@ -657,7 +791,9 @@ function modelQuotaNote(accountKey, model, kind, said, source, resetHours, provi
  *
  * 只有窗口（magpie 的按模型 rest）用它，**不在 fetch 里短路请求**：那样会把
  * 401「登录失效」也盖成 429，账号真的掉线时反而看不到（上游 index.test.mjs
- * 的既有用例正是这么测的）。
+ * 的既有用例正是这么测的）。唯一的例外是「停用账号记录」（bannedBlocked，
+ * 见上文）：它回 403 kept 而不是 429，不盖住 401 的语义；到期后照常放一次
+ * 真实请求。
  */
 const MODEL_QUOTA_HOLD_MS = 15 * 60 * 1000;
 const MODEL_QUOTA_HOLD_MAX_MS = 6 * 3600 * 1000;
@@ -793,7 +929,7 @@ function refusalWords(text) {
  * before, the same gap as the usage row's). Routes are walletRoutes', or
  * bare hosts read the old way.
  */
-async function signInHolds(accessToken, routes) {
+async function signInHolds(accessToken, routes, ctx) {
   let refused = 0;
   const all = asRoutes(routes);
   for (const route of all) {
@@ -805,6 +941,11 @@ async function signInHolds(accessToken, routes) {
         signal: AbortSignal.timeout(10_000),
       });
       if (res.status === 401 || res.status === 403) {
+        // 这个路由的 401/403 也可能是停用原话（410004 等）：记下来，调用方
+        // 据此改回 403 kept 的停用响应，而不是 401 expired。
+        const text = await res.clone().text().catch(() => "");
+        const banned = bannedText(text);
+        if (banned) noteBan(ctx, banned);
         refused++;
         try { res.body?.cancel?.(); } catch {}
         continue;
@@ -827,8 +968,8 @@ async function signInHolds(accessToken, routes) {
  * sizes and counts, no content) for the next report, and the sign-in kept;
  * or null.
  */
-async function keptRefusal(status, text, accessToken, routes, sentBody) {
-  if ((await signInHolds(accessToken, routes)) !== true) return null;
+async function keptRefusal(status, text, accessToken, routes, sentBody, ctx) {
+  if ((await signInHolds(accessToken, routes, ctx)) !== true) return null;
   const { code, message: words } = refusalWords(text);
   const message = `AutoClaw: the chat gateway answered ${status} ${words ? `"${words}"` : "with no message"}, while the credits route takes the same sign-in, so the account is not signed out.${sentBody ? ` ${shapeSaid(requestShape(sentBody))}` : ""}`;
   return new Response(JSON.stringify({ error: { message, type: status === 401 ? "authentication_error" : "permission_error", code } }), {
@@ -1377,9 +1518,11 @@ function clearCatalogCache() {
  * null when it can't be read or doesn't look like the official client's
  * catalog (the caller keeps the static table then).
  */
-async function catalogModels(providerId, accessToken, given = {}, signal) {
+async function catalogModels(providerId, accessToken, given = {}, signal, ctx = {}) {
   const token = bareToken(accessToken);
   if (!token) return null;
+  // Known ban: don't ask the catalog route; the caller's fallback table stands.
+  if (ctx?.accountKey && bannedBlocked(ctx.accountKey)) return null;
   const cacheKey = catalogCacheKey(providerId, token);
   const cached = catalogRowsCache.get(cacheKey);
   if (cached && Date.now() - cached.at <= CATALOG_ROWS_TTL_MS) return cached.rows;
@@ -1439,6 +1582,7 @@ async function catalogModels(providerId, accessToken, given = {}, signal) {
     catalogFacts.set(providerId, { at: Date.now(), models: facts });
     catalogFactsSave(providerId, facts);
     catalogRowsRemember(cacheKey, rows);
+    if (ctx?.accountKey) bannedClear(ctx.accountKey);
     return rows;
   })();
   catalogFlights.set(cacheKey, run);
@@ -1647,6 +1791,7 @@ async function callEnvelope(path, { method = "GET", body, base }) {
       : `AutoClaw ${path.split("?")[0]} non-envelope response (HTTP ${response.status}): ${redactText(text.slice(0, 200))}`);
     // 401/403 不论响应体形态都是登录失效（账号被封除外：那是账号，不是登录）
     if (response.status === 401 || response.status === 403) err.signIn = banned ? "kept" : "expired";
+    if (banned) { err.banned = true; err.words = banWords(banned); }
     throw err;
   }
   return { status: response.status, code: parsed.code, msg: parsed.msg ?? parsed.message, data: parsed.data, banned: bannedSaid(parsed) };
@@ -1723,6 +1868,10 @@ function usageStateSave() {
   try {
     // 写前先合盘：magpie 会给每个宿主进程各一份内存态（网关一个、每次 CLI
     // 读额度一个新进程），不合就把对方刚写的余额/额度行整份覆盖掉。
+    // 写前强制重读：Windows 文件时间戳粒度约 15.6ms，同一拍内两次写 mtimeMs
+    // 相同，按 mtime 比较会跳过重读，旧内存态写回时把对方刚写的行（含停用
+    // 记录）静默丢掉。写盘本身很少，每次读一份小文件可接受。
+    usageStateMtime = 0;
     modelQuotaSyncFromDisk();
     const now = Date.now();
     for (const [k, v] of Object.entries(usageState.accts)) {
@@ -1736,6 +1885,11 @@ function usageStateSave() {
         delete usageState.models[k];
         modelQuotaMemo.delete(k);
       }
+    }
+    // 停用记录：超过保留期（6h + 15m）的行删掉；墓碑行同理。
+    for (const [k, v] of Object.entries(usageState.banned ?? {})) {
+      const at = Number(v?.at);
+      if (!Number.isFinite(at) || now - at > BANNED_RECORD_KEEP_MS) delete usageState.banned[k];
     }
     const path = usageStatePath ?? usageStatePathDefault();
     mkdirSync(dirname(path), { recursive: true });
@@ -1858,11 +2012,11 @@ async function walletRead(route, path, accessToken) {
     try { payload = JSON.parse(read.text); } catch {}
   }
   const said = replySaid(read, accessToken);
-  if (status === 401 || status === 403) {
-    const banned = payload ? bannedSaid(payload) : "";
-    if (banned) throw Object.assign(new Error(`AutoClaw: ${banned}`), { banned: true });
-  }
   const code = payload && typeof payload === "object" ? payload.code : undefined;
+  if (status === 401 || status === 403 || code === SIGNED_OUT_CODE) {
+    const banned = payload ? bannedSaid(payload) : "";
+    if (banned) throw Object.assign(new Error(`AutoClaw: ${banned}`), { banned: true, words: banWords(banned) });
+  }
   if (status === 401 || status === 403 || code === SIGNED_OUT_CODE) return { refused: true, status, code, said };
   if (status === 404) return { gone: true, status, said };
   if (!res.ok) return { status, said };
@@ -2250,6 +2404,10 @@ async function dailySignin(accessToken, host, onFail) {
     });
     const read = await replyText(res);
     if (!res.ok) {
+      let env0 = null;
+      if (read.text !== undefined) { try { env0 = JSON.parse(read.text); } catch {} }
+      const banned = res.status === 401 || res.status === 403 ? (bannedSaid(env0) || "") : "";
+      if (banned) throw bannedError({ said: banned });
       onFail?.({ status: res.status, read });
       return null;
     }
@@ -2273,7 +2431,7 @@ const TASKS_GONE = Object.freeze({ gone: true });
 
 /** 查任务列表；401/403 throw（登录失效），404 返回 TASKS_GONE（路由已撤），
  * HTTP 其他失败/非 envelope 返回 null，网络错误 throw。 */
-async function taskList(accessToken, host) {
+async function taskList(accessToken, host, ctx) {
   const res = await fetch(`${host}/autoclaw-proxy/proxy/autoclaw-task-list`, {
     method: "GET",
     headers: bizHeaders(accessToken),
@@ -2282,7 +2440,7 @@ async function taskList(accessToken, host) {
   if (res.status === 401 || res.status === 403) {
     const text = await res.text().catch(() => "");
     const banned = bannedText(text);
-    if (banned) throw Object.assign(new Error(`AutoClaw: ${banned}`), { banned: true, signIn: "kept" });
+    if (banned) throw bannedError(noteBan(ctx, banned) ?? { said: banned });
     // 额度用尽的 403（810000 /「额度已用完」）是账号的量用完了，不是登录失效：
     // 与对话链路同一口径（QUOTA_CODES/QUOTA_WORDS），keep 登录、429 原样带文案。
     let d;
@@ -2305,9 +2463,9 @@ async function taskList(accessToken, host) {
 }
 
 /** 查询 daily_signin 任务状态（容错版：任何失败返回 null）。 */
-async function signinStatus(accessToken, host) {
+async function signinStatus(accessToken, host, ctx) {
   try {
-    const tasks = await taskList(accessToken, host);
+    const tasks = await taskList(accessToken, host, ctx);
     if (!Array.isArray(tasks)) return null;
     const t = tasks.find((x) => x?.task_id === "daily_signin");
     return t ? { status: String(t.status ?? ""), desc: String(t.status_description ?? ""), reward: Number(t.reward_points ?? 0) } : null;
@@ -2424,17 +2582,20 @@ async function checkinCall(hosts, path, init) {
         last = { status: res.status, read };
         continue;
       }
-      return { env, status: res.status };
+      // 停用原话出现在任何 HTTP 状态 / 业务码上（410004 等）：带出来给调用方记停用。
+      const banned = bannedSaid(env);
+      if (banned) return { env, status: res.status, banned };
     } catch { /* 换下一个 host */ }
   }
   return { unreachable: true, ...(last ?? {}) };
 }
 
 /** 只读连续签到卡片（不领取）；读不到或无法解析返回 null。供用量卡片显示今日签到状态（#2688）。 */
-async function readCheckinCard(accessToken, providerId) {
+async function readCheckinCard(accessToken, providerId, ctx) {
   const hosts = checkinCardHosts(providerId);
   const cn = providerId === "autoclaw-cn";
   const r = await checkinCall(hosts, CHECKIN_CARD_PATH, { method: "GET", headers: () => checkinHeaders(accessToken, cn) });
+  if (r.banned) noteBan(ctx, r.banned);
   if (!r.env || r.env.code !== 0) return null;
   const card = r.env.data;
   return card && typeof card === "object" && typeof card.biz_date === "string" ? card : null;
@@ -2466,10 +2627,11 @@ function cardRefusal(env, what) {
  * （card_visible 非 true，实验组 A）→ inactive；不可领 → ineligible；
  * 处理中/身份不可用/未登录/无响应/无法解析 → failed（magpie 30 分钟后重试）。
  */
-async function checkinCard(accessToken, providerId) {
+async function checkinCard(accessToken, providerId, ctx) {
   const hosts = checkinCardHosts(providerId);
   const cn = providerId === "autoclaw-cn";
   const read = await checkinCall(hosts, CHECKIN_CARD_PATH, { method: "GET", headers: () => checkinHeaders(accessToken, cn) });
+  if (read.banned) throw bannedError(noteBan(ctx, read.banned) ?? { said: read.banned });
   if (read.unreachable) return { outcome: "failed", message: `连续签到卡片无响应${saidTail(read, accessToken)}` };
   if (!read.env) return { outcome: "failed", message: `连续签到卡片无法解析${saidTail(read, accessToken)}` };
   if (read.env.code !== 0) return cardRefusal(read.env, "卡片读取");
@@ -2492,6 +2654,7 @@ async function checkinCard(accessToken, providerId) {
     headers: () => ({ ...checkinHeaders(accessToken, cn), "Content-Type": "application/json" }),
     body: JSON.stringify({ client_request_id: key }),
   });
+  if (claimed.banned) throw bannedError(noteBan(ctx, claimed.banned) ?? { said: claimed.banned });
   if (claimed.unreachable) return { outcome: "failed", message: `连续签到领取无响应${saidTail(claimed, accessToken)}` };
   if (!claimed.env) return { outcome: "failed", message: `连续签到领取结果无法解析${saidTail(claimed, accessToken)}` };
   if (claimed.env.code !== 0) {
@@ -2713,7 +2876,12 @@ function accountDisplayName(profile, fallback) {
 // 刷新（refresh token 轮换；host 必须与账号来源匹配）
 // ---------------------------------------------------------------------------
 
-async function refreshTokens(refreshToken, preferredHosts) {
+async function refreshTokens(refreshToken, preferredHosts, ctx = {}) {
+  // Known ban: answer locally with the kept sign-in, never spend the refresh token on it.
+  if (ctx?.accountKey) {
+    const held = bannedBlocked(ctx.accountKey);
+    if (held) throw bannedError(held);
+  }
   const deviceId = nonEmptyString(jwtClaim(refreshToken, "device_id")) ?? "";
   const body = JSON.stringify({ source_id: PRODUCT, device_id: deviceId, refresh_token: refreshToken });
   const isSmsAccount = /^agent/i.test(String(jwtClaim(refreshToken, "source_id") ?? ""));
@@ -2731,8 +2899,11 @@ async function refreshTokens(refreshToken, preferredHosts) {
       }
     } catch (e) {
       // 网络错误/非 envelope（20s 超时、代理断连）：换下一个 host 再试。
-      // 封禁是确定性的（每个 host 都一样），立即上抛。
-      if (e?.banned || e?.signIn === "kept") throw e;
+      // 封禁是确定性的（每个 host 都一样），立即上抛；记下停用再抛统一文案。
+      if (e?.banned || e?.signIn === "kept") {
+        const row = e?.banned ? noteBan(ctx, bannedWordsOfError(e)) : null;
+        throw row ? bannedError(row) : e;
+      }
       lastErr = e;
       continue;
     }
@@ -2741,14 +2912,16 @@ async function refreshTokens(refreshToken, preferredHosts) {
   if (!result) throw lastErr ?? new Error("AutoClaw refresh: no host attempted");
   if (result.code !== 0 || !result.data) {
     // a banned account is refused, not signed out: the sign-in is kept
-    if (result.banned) throw Object.assign(new Error(`AutoClaw: ${result.banned}`), { signIn: "kept" });
+    if (result.banned) throw bannedError(noteBan(ctx, result.banned) ?? { said: result.banned });
     const dead = result.status === 401 || result.status === 403
       || /invalid[_ ]?grant|revoked|expired|登录已失效|token 失效/i.test(String(result.msg ?? ""));
     const err = new Error(`AutoClaw token refresh failed (HTTP ${result.status}): ${result.msg ?? `code ${result.code}`}`);
     if (dead) err.signIn = "expired";
     throw err;
   }
-  return tokenFields(result.data, refreshToken);
+  const fresh = tokenFields(result.data, refreshToken);
+  if (ctx?.accountKey) bannedClear(ctx.accountKey);
+  return fresh;
 }
 
 /**
@@ -2776,9 +2949,13 @@ function rememberRotated(spent, fresh) {
   }
 }
 
-function refreshShared(refreshToken, hosts) {
+function refreshShared(refreshToken, hosts, ctx = {}) {
   if (!refreshToken) {
     throw Object.assign(new Error("AutoClaw: no refresh token to renew"), { signIn: "expired" });
+  }
+  if (ctx?.accountKey) {
+    const held = bannedBlocked(ctx.accountKey);
+    if (held) throw bannedError(held);
   }
   const memo = rotatedMemo.get(refreshToken);
   if (memo) {
@@ -2787,7 +2964,7 @@ function refreshShared(refreshToken, hosts) {
     // 下一次刷新会照常走网络路径）。
     if (typeof memo.expires === "number" && memo.expires > Date.now()) return Promise.resolve(memo);
     rotatedMemo.delete(refreshToken);
-    return refreshShared(memo.refresh, hosts);
+    return refreshShared(memo.refresh, hosts, ctx);
   }
   const held = refreshGates.get(refreshToken);
   if (held && (held.pending || Date.now() - held.at < REFRESH_SHARE_MS)) return held.promise;
@@ -2796,7 +2973,7 @@ function refreshShared(refreshToken, hosts) {
     if (!g.pending && Date.now() - g.at >= REFRESH_SHARE_MS) refreshGates.delete(k);
   }
   const gate = { at: Date.now(), pending: true, promise: null };
-  gate.promise = refreshTokens(refreshToken, hosts).then(
+  gate.promise = refreshTokens(refreshToken, hosts, ctx).then(
     (t) => {
       gate.pending = false;
       gate.at = Date.now();
@@ -3044,7 +3221,11 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
         if (!spent) {
           throw Object.assign(new Error("AutoClaw: 粘贴的 accessToken 已过期，请重新粘贴登录"), { signIn: "expired" });
         }
-        const t = await refreshShared(spent, [homeHost]);
+        const accountKey = signinAccountKey(providerId, auth);
+        const held = bannedBlocked(accountKey);
+        if (held) throw bannedError(held);
+        const t = await refreshShared(spent, [homeHost], { accountKey, providerId });
+        bannedClear(accountKey);
         // 写回失败的续期已由内存兜底交给宿主，宿主会保存它：不必再在下次使用时写
         unsavedRenewals.delete(bareToken(auth.refresh));
         // 旧链路自动补签（signinOnUsage，默认关）：task-complete 只完成每日签到，
@@ -3082,7 +3263,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           async fetch(input, init) {
             // 写回失败的续期：存储仍是它花掉的 RT 时再写一次
             if (hasUnsaved(providerId)) await saveUnsaved(client, providerId, await getAuth().catch(() => undefined));
-            // 冷却期内本地 429，不发上游
+            // 已知停用：本地 403 kept；冷却期内本地 429。两者都不发上游
             const cold = cooldownResponse(accountKey);
             if (cold) return cold;
             const release = await pacingGate.acquire(accountKey, init?.signal);
@@ -3131,6 +3312,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
                 const out = await explained(res, body, providerId, options);
                 if (!out.ok) return out;
                 accountCooldown.clear(accountKey);
+                bannedClear(accountKey);
                 return normalizeServedModelResponse(out, echoModel);
               };
 
@@ -3153,7 +3335,9 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               const fingerprint = fingerprint2 ?? fingerprint1;
               if (fingerprint && (res2.status === 401 || res2.status === 403)) {
                 try { res2.body?.cancel?.(); } catch {}
-                const holds = await signInHolds(accessToken, credits);
+                const holds = await signInHolds(accessToken, credits, ctx);
+                const banHeld = bannedBlocked(accountKey);
+                if (banHeld) return bannedChatResponse(banHeld);
                 if (holds === true) {
                   accountCooldown.noteRisk(accountKey);
                   return new Response(JSON.stringify({ error: {
@@ -3181,8 +3365,10 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               if (res2.status === 401 || res2.status === 403) {
                 const said2 = await res2.text().catch(() => "");
                 const kept = refusalWords(said1).message
-                  ? await keptRefusal(res1.status, said1, accessToken, credits, nextBody)
-                  : await keptRefusal(res2.status, said2, accessToken, credits, nextBody);
+                  ? await keptRefusal(res1.status, said1, accessToken, credits, nextBody, ctx)
+                  : await keptRefusal(res2.status, said2, accessToken, credits, nextBody, ctx);
+                const banHeld = bannedBlocked(accountKey);
+                if (banHeld) return bannedChatResponse(banHeld);
                 if (kept) return kept;
                 return new Response(JSON.stringify({ error: { message: "AutoClaw 登录已失效（两个 host 均拒绝该 token）", type: "invalid_request_error" } }), {
                   status: 401,
@@ -3214,11 +3400,14 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               const out = await explained(res, sentBody, providerId, options);
               if (!out.ok) return out;
               accountCooldown.clear(accountKey);
+              bannedClear(accountKey);
               return normalizeServedModelResponse(out, echoModel);
             }
             const spent = await refusedNotSignIn(res, { accountKey, model: routeModel, providerId });
             if (spent) { noteRefusalCooldown(accountKey, spent); return spent; }
-            const kept = await keptRefusal(res.status, await res.text().catch(() => ""), accessToken, credits, sentBody);
+            const kept = await keptRefusal(res.status, await res.text().catch(() => ""), accessToken, credits, sentBody, { accountKey, model: routeModel, providerId });
+            const banHeld = bannedBlocked(accountKey);
+            if (banHeld) return bannedChatResponse(banHeld);
             if (kept) return kept;
             return new Response(JSON.stringify({ error: { message: "AutoClaw 登录已失效", type: "invalid_request_error" } }), {
               status: 401,
@@ -3237,10 +3426,12 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
         const hosts = providerId === "autoclaw-cn" ? [CN_HOST, GLOBAL_HOST] : [GLOBAL_HOST, CN_HOST];
         const token = bareToken(auth.access);
         const cfg = signinConfig(options);
+        const accountKey = signinAccountKey(providerId, auth);
+        const taskCtx = { accountKey, providerId };
         try {
           const [{ data, tries }, signin] = await Promise.all([
             fetchWallets(token, walletRoutes(providerId)),
-            signinStatus(token, hosts[0]).then((s) => s ?? signinStatus(token, hosts[1] ?? hosts[0])),
+            signinStatus(token, hosts[0], taskCtx).then((s) => s ?? signinStatus(token, hosts[1] ?? hosts[0], taskCtx)),
           ]);
           // 旧链路自动补签（默认关，需 signinOnUsage=true）：查额度且未签才触发。
           if (signin && signin.status !== "completed" && (cfg.signin && cfg.signinOnUsage)) {
@@ -3248,12 +3439,12 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           }
           let signinFinal = signin?.status === "completed"
             ? signin
-            : (await signinStatus(token, hosts[0]).then((s) => s ?? signinStatus(token, hosts[1] ?? hosts[0])) ?? signin);
+            : (await signinStatus(token, hosts[0], taskCtx).then((s) => s ?? signinStatus(token, hosts[1] ?? hosts[0], taskCtx)) ?? signin);
           // 旧 daily_signin 任务已下线（国内 task 路由 404；海外 task-complete 404，task-list
           // 停在 pending），今天签没签看 2.6 连续签到卡片（只读，不领取；#2688）。已领的卡片
           // 不要求 card_visible（#2706 的卡片原文没有这一项），未领的要卡片可见才算。
           if (signinFinal?.status !== "completed") {
-            const card = await readCheckinCard(token, providerId).catch(() => null);
+            const card = await readCheckinCard(token, providerId, taskCtx).catch(() => null);
             if (card?.claim_status === "claimed") {
               signinFinal = { status: "completed", desc: "", reward: optNumber(card.claimed_amount) ?? signinFinal?.reward };
             } else if (card?.card_visible === true && card.claim_status === "unclaimed") {
@@ -3265,8 +3456,15 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           // 状态和原话，不再是含糊的「无数据（token 可能不属于该 host）」
           // （煮酒 12-18、12-19）。total_balance 为 null/空串/非数的回复不算读到：
           // Number(null)===0 会把账号记成整池花光，路由也会当它已耗尽。
-          if (!data) return { error: walletsError(tries), windows: [] };
+          if (!data) {
+            // 停用账号的积分接口多半只回 410000「请重新登录」：有停用记录（或
+            // 本次读到了停用原话）就照实说停用，不说「请重新登录」。
+            const held = bannedBlocked(accountKey);
+            if (held) return { error: bannedUserMessage(held), signIn: "kept", windows: [] };
+            return { error: walletsError(tries), windows: [] };
+          }
           const total = Number(data.total_balance);
+          bannedClear(accountKey);
 
           const rows = Array.isArray(data.wallets) ? data.wallets : [];
           const named = rows
@@ -3356,7 +3554,10 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             windows,
           };
         } catch (e) {
-          if (e?.banned) return { error: e.message, signIn: "kept", windows: [] };
+          if (e?.banned) {
+            const row = bannedNote(accountKey, providerId, bannedWordsOfError(e)) ?? { said: e.words };
+            return { error: bannedUserMessage(row), signIn: "kept", windows: [] };
+          }
           return { error: `积分查询失败: ${e?.message ?? e}`, windows: [] };
         }
       },
@@ -3371,6 +3572,8 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
         const first = await saveUnsaved(client, providerId, await getAuth());
         if (first?.type !== "oauth" || !first.access) throw new Error("未登录");
         const hosts = providerId === "autoclaw-cn" ? [CN_HOST, GLOBAL_HOST] : [GLOBAL_HOST, CN_HOST];
+        const held = bannedBlocked(signinAccountKey(providerId, first));
+        if (held) throw bannedError(held);
 
         // ── 活动奖励 + 每日签到 ─────────────────────────────────────────────
         // 用**当前 access token** 调 user-info（桌面端指纹）触发活动奖励，再走
@@ -3392,7 +3595,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           // 旧 RT 已作废，还拿着它的调用方直接拿兜底令牌。
           let fresh;
           try {
-            fresh = await refreshShared(spent, [homeHost]);
+            fresh = await refreshShared(spent, [homeHost], { accountKey: signinAccountKey(providerId, auth), providerId });
           } catch (e) {
             if (e?.signIn !== "expired" || spentAll.length > 3) throw e;
             // RT 被判作废：可能是另一个 magpie 进程刚花掉它，正在写回新令牌。
@@ -3455,7 +3658,10 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           //    （claimed/done/不可领）留在外层 cardPart 里，重试时不再领第二次；
           //    只有 failed 才在下一轮重来。
           if (!cardPart || cardPart.outcome === "failed") {
-            cardPart = await checkinCard(token, providerId).catch((e) => ({ outcome: "failed", message: `连续签到失败：${e?.message ?? e}` }));
+            cardPart = await checkinCard(token, providerId, { accountKey: signinAccountKey(providerId, auth), providerId }).catch((e) => {
+              if (e?.banned) throw e;
+              return { outcome: "failed", message: `连续签到失败：${e?.message ?? e}` };
+            });
           }
 
           // ③ 每日签到：双 host 都查不到任务时这一套记 failed（30 分钟后重试），
@@ -3471,7 +3677,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             let homeGone = false;
             for (const [i, h] of hosts.entries()) {
               try {
-                const tasks = await taskList(token, h);
+                const tasks = await taskList(token, h, { accountKey: signinAccountKey(providerId, auth), providerId });
                 if (tasks === TASKS_GONE) {
                   // 主 host 撤了任务路由：这一套签到在本区已下线（plugins#2706）。
                   if (i === 0) homeGone = true;
@@ -3568,10 +3774,22 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
         // is never a sign-out: chat, usage and refresh judge the sign-in.
         // The host-given table can be a pre-rename cache (raw keys): normalize
         // it to public ids before handing it back as the fallback.
-        const fallback = () => normalizeModelTable(providerId, provider?.models);
+        const fallback = (why) => {
+          const table = normalizeModelTable(providerId, provider?.models);
+          if (why) {
+            table[FELL_BACK] = true;
+            table[FELL_BACK_WHY] = why;
+          }
+          return table;
+        };
         if (auth?.type !== "oauth" || !auth.access) return fallback();
-        const live = await catalogModels(providerId, auth.access, provider.models, signal);
-        return live ?? fallback();
+        const accountKey = signinAccountKey(providerId, auth);
+        const held = bannedBlocked(accountKey);
+        if (held) return fallback(bannedUserMessage(held));
+        const live = await catalogModels(providerId, auth.access, provider.models, signal, { accountKey });
+        if (live) return live;
+        const nowBanned = bannedBlocked(accountKey);
+        return fallback(nowBanned ? bannedUserMessage(nowBanned) : undefined);
       },
     },
   });
@@ -4146,6 +4364,7 @@ export const AutoclawCnAuthPlugin = makeAutoclawPlugin({
 /** 测试辅助（magpie/OpenCode 不会把它当插件调用）。 */
 export const _internal = {
   settleMs: SETTLE_MS, unsavedRenewals,
+  bannedNote, bannedBlocked, bannedUntil, bannedClear, bannedUserMessage, bannedChatResponse, bannedError, banWords, BANNED_HOLD_MS, BANNED_RECORD_KEEP_MS,
   quotaRefusal, accountRefusal, fingerprintRefusal, bannedSaid,
   signInHolds, refusalWords, walletRoutes, fetchWallets, walletsError,
   makePluginForTest: makeAutoclawPlugin,
