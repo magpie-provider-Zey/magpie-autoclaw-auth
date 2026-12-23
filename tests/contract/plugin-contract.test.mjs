@@ -294,3 +294,19 @@ test("自动滑块：captcha-config 未启用时不启动 minter，直接回引�
   assert.ok(String(out.url).startsWith("http://127.0.0.1:"))
   await abortOAuth(out)
 })
+
+test("provider.models 回退：宿主缓存表把 apiId 写成公开 id 时仍还原 raw api.id", async (t) => {
+  freshState(t)
+  const p = await AutoclawAuthPlugin({ client: dummyClient }, {})
+  // 2026-12-23 实测：海外号封停后回退表里 apiId 被写成 glm-auto 这类公开 id
+  const cache = {
+    "glm-auto": { id: "glm-auto", name: "GLM Auto", apiId: "glm-auto", api: { id: "glm-auto" }, url: "https://autoglm-api.autoglm.ai", npm: "@ai-sdk/openai-compatible", context: 200000 },
+    "glm-5.4": { id: "glm-5.4", name: "GLM-5.4", apiId: "glm-5.4", url: "https://autoglm-api.autoglm.ai" },
+  }
+  const out = await p.provider.models({ id: "autoclaw", models: cache }, { auth: {} })
+  assert.equal(out["glm-auto"].api.id, "zai_auto")
+  assert.equal(out["glm-auto"].apiId, "zai_auto")
+  assert.equal(out["glm-5.4"].api.id, "zai_glm-5.4")
+  assert.equal(out["glm-5.4"].apiId, "zai_glm-5.4")
+  assert.equal(out["glm-5.4"].api.url, "https://autoglm-api.autoglm.ai")
+})

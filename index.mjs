@@ -1077,20 +1077,33 @@ function normalizeModelTable(providerId, given) {
   const table = autoclawModels(providerId);
   for (const [key, row] of Object.entries(given ?? {})) {
     if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-    const raw = row.apiId ?? row.api?.id ?? row.id ?? key;
-    const publicId = publicIdOf(raw);
+    const candidates = [row.apiId, row.api?.id, row.id, key].filter((x) => typeof x === "string" && x);
+    const publicId = publicIdOf(candidates[0] ?? key);
     const known = table[publicId];
+    // raw：在册映射优先；其次表里带厂商前缀的候选；否则用 rawByPublic / 事实表反查；
+    // 宿主缓存被写成公开 id 的 apiId 不可信（2026-12-23 实测）。
+    let raw = known?.api?.id
+      ?? candidates.find((x) => /^(?:zai|zaicoding)_/.test(x));
+    if (!raw) {
+      for (const [pub, r] of rawByPublic) if (pub === publicId) raw = r;
+    }
+    if (!raw) {
+      const facts = catalogFactsOf(providerId, Date.now(), CATALOG_DISPLAY_TTL_MS);
+      raw = facts?.[publicId]?.raw;
+    }
+    raw ??= candidates[0] ?? key;
     const name = displayNameFor({ name: row.name ?? known?.name ?? publicId }, publicId, known);
     const prevApi = row.api && typeof row.api === "object" ? row.api : {};
     out[publicId] = {
       ...row,
       id: publicId,
       name,
+      apiId: raw,
       api: {
         ...prevApi,
         id: raw,
-        url: prevApi.url ?? known?.api?.url ?? hostOf(providerId),
-        npm: prevApi.npm ?? known?.api?.npm ?? SDK_NPM,
+        url: prevApi.url ?? row.url ?? known?.api?.url ?? hostOf(providerId),
+        npm: prevApi.npm ?? row.npm ?? known?.api?.npm ?? SDK_NPM,
       },
     };
   }
