@@ -100,10 +100,10 @@ function isChatChunk(value) {
 // Returns { frame, done, chat } where done means this frame was data: [DONE].
 function rewriteSseFrame(frame, requestedModel, state) {
   const separatorMatch = /(\r\n\r\n|\n\n|\r\r)$/.exec(frame);
-  if (!separatorMatch) return { frame, done: false };
-  const body = frame.slice(0, frame.length - separatorMatch[0].length);
-  const separator = separatorMatch[0];
-  const newline = separator.startsWith("\r\n") ? "\r\n" : separator.startsWith("\n") ? "\n" : "\r";
+  const separator = separatorMatch ? separatorMatch[0] : "";
+  const body = separator ? frame.slice(0, frame.length - separator.length) : frame;
+  const newline = separator.startsWith("\r\n") || body.includes("\r\n") ? "\r\n" : separator.startsWith("\r") ? "\r" : "\n";
+  const tail = separator || `${newline}${newline}`;
   const lines = body.split(/\r\n|\n|\r/);
   const dataLines = [];
   let firstDataIndex = -1;
@@ -117,7 +117,12 @@ function rewriteSseFrame(frame, requestedModel, state) {
   if (firstDataIndex < 0) return { frame, done: false };
   const payload = dataLines.join("\n");
   if (!payload.trim()) return { frame, done: false };
-  if (payload.trim() === "[DONE]") return { frame, done: true };
+  if (payload.trim() === "[DONE]") {
+    // A stream may end right after [DONE] without its blank line: give the
+    // frame a proper terminator when missing so the next event is not glued on.
+    if (!separator) return { frame: `data: [DONE]${tail}`, done: true };
+    return { frame, done: true };
+  }
   let value;
   try {
     value = JSON.parse(payload);
@@ -134,7 +139,7 @@ function rewriteSseFrame(frame, requestedModel, state) {
   for (let i = firstDataIndex + 1; i < lines.length; i += 1) {
     if (!lines[i].startsWith("data:")) replacement.push(lines[i]);
   }
-  return { frame: replacement.join(newline) + separator, done: false };
+  return { frame: replacement.join(newline) + tail, done: false };
 }
 
 function normalizeSseBody(body, requestedModel) {

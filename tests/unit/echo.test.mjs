@@ -96,3 +96,37 @@ test("嵌套业务字段里的 model 不被改", () => {
   assert.equal(out.model, "pub")
   assert.equal(out.choices[0].message.tool_calls[0].function.arguments, JSON.stringify({ model: "inner" }))
 })
+
+test("流尾 [DONE] 没有空行时只输出一个 [DONE]", async () => {
+  const res = sseResponse([
+    'data: {"id":"1","object":"chat.completion.chunk","model":"up","choices":[{"delta":{"content":"a"}}]}\n\n',
+    "data: [DONE]",
+  ])
+  const out = await normalizeServedModelResponse(res, "pub")
+  const text = await readAll(out)
+  assert.equal((text.match(/\[DONE\]/g) || []).length, 1, text)
+  assert.ok(text.endsWith("data: [DONE]\n\n"), JSON.stringify(text.slice(-30)))
+})
+
+test("[DONE] 后上游还有帧时停读并丢弃尾帧", async () => {
+  let pulls = 0
+  const encoder = new TextEncoder()
+  const body = new ReadableStream({
+    pull(controller) {
+      pulls++
+      if (pulls === 1) controller.enqueue(encoder.encode('data: {"id":"1","object":"chat.completion.chunk","model":"up","choices":[{"delta":{}}]}\n\ndata: [DONE]\n\n'))
+      else controller.enqueue(encoder.encode('data: {"id":"2","object":"chat.completion.chunk","model":"up","choices":[]}\n\n'))
+    },
+  })
+  const res = new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } })
+  const text = await readAll(await normalizeServedModelResponse(res, "pub"))
+  assert.ok(!text.includes('"id":"2"'))
+  assert.equal((text.match(/\[DONE\]/g) || []).length, 1)
+  assert.ok(pulls <= 2)
+})
+
+test("非 chat 流结束不补 [DONE]", async () => {
+  const res = sseResponse(['event: ping\ndata: {}\n\n'])
+  const text = await readAll(await normalizeServedModelResponse(res, "pub"))
+  assert.ok(!text.includes("[DONE]"))
+})

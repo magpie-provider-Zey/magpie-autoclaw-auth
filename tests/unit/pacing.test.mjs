@@ -127,3 +127,30 @@ test("cooldown: 不同 key 独立、Map 有上限", () => {
   assert.notEqual(cd.blocked("k9"), null)
   assert.equal(cd.blocked("k0"), null)
 })
+
+test("队列在定时器唤醒后被放行（不会永久挂起）", async () => {
+  // real timers, small interval: acquire 1st immediately, 2nd must wait for
+  // the window and then be granted without anyone releasing.
+  const gate = createPacingGate({ minIntervalMs: 40, jitter: 0, maxInFlight: 2 })
+  const r1 = await gate.acquire("k")
+  const started = Date.now()
+  const r2 = await gate.acquire("k")
+  assert.equal(typeof r2, "function")
+  assert.ok(Date.now() - started >= 20, "second acquire waited for the interval")
+  r1()
+  r2()
+})
+
+test("在途请求占满时：释放后排队请求立刻得到（定时器不抢跑）", async () => {
+  const gate = createPacingGate({ minIntervalMs: 0, jitter: 0, maxInFlight: 1 })
+  const r1 = await gate.acquire("k")
+  const p2 = gate.acquire("k")
+  let done = false
+  p2.then(() => { done = true })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(done, false)
+  r1()
+  const r2 = await p2
+  assert.equal(done, true)
+  r2()
+})

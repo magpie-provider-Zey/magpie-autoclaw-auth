@@ -178,3 +178,70 @@ test("provider 钩子 models() 在未登录时返回静态表", async (t) => {
   const out = await p.provider.models({ id: "autoclaw", models: I.autoclawModels("autoclaw") }, { auth: {} })
   assert.ok(out && Object.keys(out).length >= 5)
 })
+
+async function abortOAuth(out) {
+  const http = await import("node:http")
+  const u = new URL(out.localUrl ?? out.url)
+  const k = u.searchParams.get("k")
+  await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: u.port, path: `/abort?k=${k}`, method: "POST", headers: { "Content-Type": "application/json" } }, (res) => { res.resume(); res.on("end", resolve) })
+    req.on("error", reject)
+    req.end(JSON.stringify({ reason: "test cleanup" }))
+  })
+  await out.callback().then(() => assert.fail("callback should reject after abort"), () => {})
+}
+
+test("自动滑块：captcha-config 启用且 minter 失败时回退引导页 URL，耗时不超上限", async (t) => {
+  freshState(t)
+  const prevEnv = process.env.AUTOCLAW_AUTO_CAPTCHA
+  delete process.env.AUTOCLAW_AUTO_CAPTCHA
+  const calls = withFetch(t, async (url) => {
+    if (String(url).includes("oauth-captcha-config")) return jsonResponse({ code: 0, data: { enabled: true } })
+    return jsonResponse({ code: 0, data: {} })
+  })
+  t.after(() => { if (prevEnv === undefined) delete process.env.AUTOCLAW_AUTO_CAPTCHA; else process.env.AUTOCLAW_AUTO_CAPTCHA = prevEnv })
+  let mintCalls = 0
+  const started = Date.now()
+  const out = await I.startLocalOAuth("google", undefined, async () => { mintCalls++; return { ok: false, reason: "slider_not_accepted" } })
+  const elapsed = Date.now() - started
+  assert.equal(mintCalls, 1)
+  assert.ok(elapsed < 3000, `elapsed ${elapsed}ms`)
+  assert.ok(String(out.url).startsWith("http://127.0.0.1:"))
+  assert.ok(out.instructions.includes("手动"))
+  assert.ok(calls.some((c) => String(c.url).includes("oauth-captcha-config")))
+  await abortOAuth(out)
+})
+
+test("自动滑块：minter 成功拿到回执后调 oauth-url 返回上游授权页地址", async (t) => {
+  freshState(t)
+  const prevEnv = process.env.AUTOCLAW_AUTO_CAPTCHA
+  delete process.env.AUTOCLAW_AUTO_CAPTCHA
+  const state = "oauth-state-123"
+  withFetch(t, async (url, init) => {
+    if (String(url).includes("oauth-captcha-config")) return jsonResponse({ code: 0, data: { enabled: true } })
+    if (String(url).includes("google-oauth-url")) {
+      const body = JSON.parse(init.body)
+      assert.equal(body.ali_captcha_verify_param, "receipt-abc")
+      return jsonResponse({ code: 0, data: { oauth_url: `https://accounts.google.test/authorize?state=${state}&x=1` } })
+    }
+    return jsonResponse({ code: 0, data: {} })
+  })
+  t.after(() => { if (prevEnv === undefined) delete process.env.AUTOCLAW_AUTO_CAPTCHA; else process.env.AUTOCLAW_AUTO_CAPTCHA = prevEnv })
+  const out = await I.startLocalOAuth("google", undefined, async () => ({ ok: true, receipt: "receipt-abc", drags: 1 }))
+  assert.ok(String(out.url).startsWith("https://accounts.google.test/authorize?"))
+  assert.ok(out.instructions.includes("已完成安全验证"))
+  await abortOAuth(out)
+})
+
+test("自动滑块：captcha-config 未启用时不启动 minter，直接回引导页", async (t) => {
+  freshState(t)
+  const prevEnv = process.env.AUTOCLAW_AUTO_CAPTCHA
+  delete process.env.AUTOCLAW_AUTO_CAPTCHA
+  withFetch(t, async () => jsonResponse({ code: 0, data: { enabled: false } }))
+  t.after(() => { if (prevEnv === undefined) delete process.env.AUTOCLAW_AUTO_CAPTCHA; else process.env.AUTOCLAW_AUTO_CAPTCHA = prevEnv })
+  let mintCalls = 0
+  const out = await I.startLocalOAuth("google", undefined, async () => { mintCalls++; return { ok: true, receipt: "x" } })
+  assert.equal(mintCalls, 0)
+  assert.ok(String(out.url).startsWith("http://127.0.0.1:"))
+  await abortOAuth(out)
+})

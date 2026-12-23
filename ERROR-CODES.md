@@ -7,18 +7,18 @@
 | 场景 | 状态 | code | 头 / 说明 |
 |---|---|---|---|
 | 登录被上游拒绝 | 401 | — | `X-Magpie-Sign-In: expired`：两个 host 都拒绝该 token，或本区网关 401/403/410000 且不是封号 |
-| 登录仍有效（封号/指纹拒绝） | 403 | — | `X-Magpie-Sign-In: kept`：账号被封（410004）或指纹被拒而登录仍有效；fingerprint 命中还记风控退避 |
+| 登录仍有效（封号/指纹拒绝） | 403 | — | `X-Magpie-Sign-In: kept`：账号被封（410004）或指纹被拒而登录仍有效；封号与指纹拒绝都记风控退避 |
 | 上游拒绝客户端指纹 | 403 | — | message 说明登录仍然有效；`X-Magpie-Sign-In: kept`（`signInHolds === true` 时） |
 | 按模型免费额度用尽 | 403 → 合成 429 | — | 上游 810000「免费额度已用完」：只给被请求的那个模型出 `used:100` 窗口，不改账号登录态 |
 | 请求形状被上游拒绝 | 406 | — | 插件按官方客户端形状改写请求后仍被拒：返回脱敏后的拒绝提示 |
-| 本地账号冷却中 | 429 | `account_cooldown` | `Retry-After: <秒>`：冷却期内不发上游（429 按上游 Retry-After，403 风控 30s 起翻倍封顶 10 分钟，任何 2xx 清零） |
+| 本地账号冷却中 | 429 | `account_cooldown` | `Retry-After: <秒>`：冷却期内不发上游（429 按上游 Retry-After，403 封号/指纹拒绝 30s 起翻倍封顶 10 分钟，任何 2xx 清零，其它 4xx/5xx 不计） |
 | 自动安全验证失败回退 | — | `captcha_required`（引导页文案） | 自动滑块失败时回退到本地引导页手动完成；不抛异常、不锁死登录 |
 | 上游 5xx / 网络失败 / 超时 | 原状态或 502/504 | — | `callEnvelope` 超时 20s；消息经 `redactText` 脱敏后截断 |
 | 未登录 / 登录态缺失 | — | — | 不进入 loader；刷新时缺 refresh token 直接判过期，请重新粘贴登录 |
 
 ## 脱敏规则（`redact.mjs`）
 
-`Bearer`/`Basic` 令牌、JWT（`eyJ...`）、`access_token|refresh_token|id_token|token|api_key|key|secret|cookie|authorization` 键值对、11 位手机号 → `[redacted]`。
+`Bearer`/`Basic` 令牌、JWT（`eyJ...`）、`access_token|refresh_token|id_token|token|api_key|apikey|x-api-key|secret|cookie|authorization|auth|password|passwd` 键值对、11 位手机号 → `[redacted]`。
 错误文本先脱敏再截断；上游错误正文的业务语义保留。
 
 ## 状态码 → 宿主行为

@@ -41,7 +41,17 @@ if (!reg.summary?.zh || !reg.summary?.en) fail("registry-entry 缺 summary.zh/en
 const readme = read("README.md")
 if (!readme.includes("assets/icon.svg")) fail("README.md 未引用 assets/icon.svg")
 const stale = [/\b20\d\d-\d\d-\d\d\b/, /实测/, /测试通过/, /当前/, /待上游/]
-for (const re of stale) { const m = readme.match(re); if (m) fail(`README.md 含过期文案：${m[0]}`) }
+for (const docName of ["README.md", "README.en.md"]) {
+  const docText = docName === "README.md" ? readme : read(docName)
+  for (const re of stale) { const m = docText.match(re); if (m) fail(`${docName} 含过期文案：${m[0]}`) }
+}
+// icon must be the same SVG as assets/icon.svg
+try {
+  const iconSvg = read("assets/icon.svg")
+  const raw = pkg.magpie.icon.replace(/^data:image\/svg\+xml,/, "")
+  const decoded = pkg.magpie.icon.startsWith("data:image/svg+xml;base64,") ? Buffer.from(pkg.magpie.icon.split(",")[1], "base64").toString("utf8") : decodeURIComponent(raw)
+  if (decoded.replace(/\s+/g, "") !== iconSvg.replace(/\s+/g, "")) fail("magpie.icon 与 assets/icon.svg 不是同一份 SVG")
+} catch (e) { fail("icon 比对失败：" + e.message) }
 if (!readme.includes("zai_glm-5.4")) fail("README.md 模型表缺 zai_glm-5.4")
 
 // syntax: every .mjs at root, scripts/, tests/unit, tests/contract

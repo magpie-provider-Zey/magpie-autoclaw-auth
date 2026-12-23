@@ -63,7 +63,7 @@ export function createPacingGate(options = {}) {
   function bucketOf(key) {
     let b = buckets.get(key);
     if (!b) {
-      b = { active: 0, nextAt: 0, queue: [] };
+      b = { active: 0, nextAt: 0, queue: [], timerPending: false };
       buckets.set(key, b);
       cleanMap(buckets, maxKeys);
     } else {
@@ -72,6 +72,25 @@ export function createPacingGate(options = {}) {
       buckets.set(key, b);
     }
     return b;
+  }
+
+  function recordWindow(b, key) {
+    b.nextAt = now() + Math.max(0, minIntervalMs + minIntervalMs * jitter * (rand() * 2 - 1));
+    return b.nextAt;
+  }
+
+  function armWakeup(b, key) {
+    // A queued request was refused by the interval and no one else will call
+    // kick() when the window elapses (release only happens on completion), so
+    // schedule the next kick ourselves. One pending timer per bucket.
+    if (b.timerPending || b.queue.length === 0 || b.active >= maxInFlight) return;
+    const wait = b.nextAt - now();
+    if (!(wait > 0)) return;
+    b.timerPending = true;
+    Promise.resolve(sleep(wait)).then(() => {
+      b.timerPending = false;
+      kick(key);
+    }, () => { b.timerPending = false; });
   }
 
   function kick(key) {
@@ -84,11 +103,13 @@ export function createPacingGate(options = {}) {
         continue;
       }
       const at = now();
-      if (at < b.nextAt) break;
+      if (at < b.nextAt) {
+        armWakeup(b, key);
+        break;
+      }
       b.queue.shift();
       b.active += 1;
-      const jitterMs = minIntervalMs * jitter * (rand() * 2 - 1);
-      b.nextAt = at + Math.max(0, minIntervalMs + jitterMs);
+      recordWindow(b, key);
       let released = false;
       const release = () => {
         if (released) return;
@@ -98,8 +119,8 @@ export function createPacingGate(options = {}) {
       };
       next.resolve(release);
     }
-    const idle = b.active === 0 && b.queue.length === 0;
-    if (idle) b.nextAt = 0;
+    // Keep nextAt after the bucket goes idle: sequential requests from the
+    // same account must still respect the minimum start interval.
   }
 
   async function acquire(key, signal) {
@@ -123,11 +144,6 @@ export function createPacingGate(options = {}) {
       entry.resolve = wrappedResolve;
       b.queue.push(entry);
       kick(key);
-      // If the gate is waiting on the interval, schedule a kick when it elapses.
-      if (b.active < maxInFlight && b.queue.length && now() < b.nextAt) {
-        const wait = b.nextAt - now();
-        Promise.resolve(sleep(wait)).then(() => kick(key), () => {});
-      }
     });
   }
 
@@ -198,12 +214,12 @@ export function createAccountCooldown(options = {}) {
   const riskBaseMs = Number.isFinite(options.riskBaseMs) ? options.riskBaseMs : 30_000;
   const riskMaxMs = Number.isFinite(options.riskMaxMs) ? options.riskMaxMs : 10 * 60_000;
   const maxKeys = Number.isFinite(options.maxKeys) ? options.maxKeys : DEFAULT_MAX_KEYS;
-  const rows = new Map(); // key -> { until, strikes }
+  const rows = new Map(); // key -> { until, strikes, lastRiskAt }
 
   function rowOf(key) {
     let r = rows.get(key);
     if (!r) {
-      r = { until: 0, strikes: 0 };
+      r = { until: 0, strikes: 0, lastRiskAt: 0 };
       rows.set(key, r);
       cleanMap(rows, maxKeys);
     } else {
@@ -224,6 +240,7 @@ export function createAccountCooldown(options = {}) {
     const t = now();
     if (r.until <= t) {
       if (r.until) r.until = 0;
+      if (r.strikes && t - r.lastRiskAt > riskMaxMs) r.strikes = 0;
       return null;
     }
     return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil((r.until - t) / 1000)) };
@@ -240,7 +257,11 @@ export function createAccountCooldown(options = {}) {
   function noteRisk(key) {
     const t = now();
     const r = rowOf(key);
+    // A new risk signal long after the backoff cap has elapsed starts over at
+    // the base delay instead of continuing an old strike chain.
+    if (r.strikes && t - r.lastRiskAt > riskMaxMs) r.strikes = 0;
     r.strikes = Math.min(20, r.strikes + 1);
+    r.lastRiskAt = t;
     const ms = Math.min(riskMaxMs, riskBaseMs * 2 ** (r.strikes - 1));
     r.until = t + ms;
     return { until: r.until, retryAfterSeconds: Math.max(1, Math.ceil(ms / 1000)), strikes: r.strikes };
@@ -251,12 +272,13 @@ export function createAccountCooldown(options = {}) {
     if (!r) return;
     r.until = 0;
     r.strikes = 0;
+    r.lastRiskAt = 0;
   }
 
   function sweep() {
     const t = now();
     for (const [k, r] of rows) {
-      if (r.until <= t && r.strikes === 0) rows.delete(k);
+      if (r.until <= t && (r.strikes === 0 || t - r.lastRiskAt > riskMaxMs)) rows.delete(k);
     }
   }
 

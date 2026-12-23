@@ -52,13 +52,16 @@ function cooldownResponse(accountKey) {
   );
 }
 
-function noteUpstreamFailure(accountKey, res, kind) {
+function noteUpstreamFailure(accountKey, res) {
   if (!accountKey || !res) return;
-  if (res.status === 429) {
-    accountCooldown.noteLimit(accountKey, res.headers);
-  } else if (kind === "risk") {
-    accountCooldown.noteRisk(accountKey);
-  }
+  // Only upstream 429 starts a limit cooldown. Other failures (400/406/5xx)
+  // are not risk signals: a plain 500 must never park the account.
+  if (res.status === 429) accountCooldown.noteLimit(accountKey, res.headers);
+}
+
+/** 403 ban (accountRefusal) is a risk signal for this account. */
+function noteRefusalCooldown(accountKey, refusal) {
+  if (accountKey && refusal && refusal.status === 403) accountCooldown.noteRisk(accountKey);
 }
 
 const APP_ID = "100003";
@@ -2966,18 +2969,18 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               const res1 = await tryFetch(hosts[0]);
               if (res1.status !== 401 && res1.status !== 403) {
                 if (res1.ok) modelQuotaNote(accountKey, routeModel, "ok");
-                else noteUpstreamFailure(accountKey, res1, "risk");
+                else noteUpstreamFailure(accountKey, res1);
                 return served(res1, nextBody, routeModel);
               }
               // a spent quota or a ban is the account's on every host: not asked again
               const spent1 = await refusedNotSignIn(res1, ctx);
-              if (spent1) return spent1;
+              if (spent1) { noteRefusalCooldown(accountKey, spent1); return spent1; }
               const fingerprint1 = await fingerprintRefusal(res1);
               // the account's home host's words: the other host may only be refusing a token it never issued
               const said1 = await res1.text().catch(() => "");
               const res2 = await tryFetch(hosts[1]);
               const spent2 = await refusedNotSignIn(res2, ctx);
-              if (spent2) return spent2;
+              if (spent2) { noteRefusalCooldown(accountKey, spent2); return spent2; }
               const fingerprint2 = await fingerprintRefusal(res2);
               const fingerprint = fingerprint2 ?? fingerprint1;
               if (fingerprint && (res2.status === 401 || res2.status === 403)) {
@@ -3019,7 +3022,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
                 });
               }
               if (res2.ok) modelQuotaNote(accountKey, routeModel, "ok");
-              else noteUpstreamFailure(accountKey, res2, "risk");
+              else noteUpstreamFailure(accountKey, res2);
               return served(res2, nextBody, routeModel);
             }
 
@@ -3036,14 +3039,14 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             });
             if (res.status !== 401 && res.status !== 403) {
               if (res.ok) modelQuotaNote(accountKey, model, "ok");
-              else noteUpstreamFailure(accountKey, res, "risk");
+              else noteUpstreamFailure(accountKey, res);
               const out = await explained(res, sentBody, providerId, options);
               if (!out.ok) return out;
               accountCooldown.clear(accountKey);
               return normalizeServedModelResponse(out, model);
             }
             const spent = await refusedNotSignIn(res, { accountKey, model, providerId });
-            if (spent) return spent;
+            if (spent) { noteRefusalCooldown(accountKey, spent); return spent; }
             const kept = await keptRefusal(res.status, await res.text().catch(() => ""), accessToken, credits, sentBody);
             if (kept) return kept;
             return new Response(JSON.stringify({ error: { message: "AutoClaw 登录已失效", type: "invalid_request_error" } }), {
@@ -3480,7 +3483,7 @@ const overseaOAuthMethod = {
  * url = 本地引导页（滑块在内完成，之后自动跳授权页）；callback 挂起等 code，
  * 拿到后直连上游换 token。
  */
-async function startLocalOAuth(vendor, openFn) {
+async function startLocalOAuth(vendor, openFn, minter) {
   const deviceId = newDeviceId();
   const state = {
     captchaReceipt: null,
@@ -3489,8 +3492,6 @@ async function startLocalOAuth(vendor, openFn) {
     // /open-auth 从上游授权页地址里读出的 state；回调必须原样带回（防 login CSRF）
     expectedOauthState: null,
     error: null,
-    // 自动滑块期间 / 自动完成后，headless 页关闭时的 beacon 不算用户取消
-    ignorePageClose: false,
   };
   const waiters = [];
   const notify = () => { while (waiters.length) waiters.shift()(); };
@@ -3550,6 +3551,33 @@ async function startLocalOAuth(vendor, openFn) {
     throw new Error(`本地端口 ${FIXED_PORTS.join("/")} 均被占用——OAuth 回调需要其中之一（官方 client 白名单端口）。请关闭占用进程（可能是 AutoClaw 桌面端或其 TokenServer）后重试。`);
   }
 
+  // 用已收到的滑块回执调上游拿授权页地址；同时记下上游放进授权页的 state
+  // （回调必须原样带回，防 login CSRF）。供 /open-auth 与自动验证两条路复用。
+  const openAuth = async () => {
+    // ⚠️ redirect_uri 必须是官方 client 注册过的白名单形态：
+    // http://localhost:<port>/auth/callback-<vendor>（host=localhost、固定路径、
+    // 端口为官方 TokenServer 端口池之一），随机端口/自定路径会被
+    // {"detail":"Redirect URI not registered for this client"} 拒绝。
+    const redirectUri = `http://localhost:${fixedPort}/auth/callback-${vendor}`;
+    const bodyObj = { source_id: PRODUCT, device_id: deviceId, navigate_uri: redirectUri };
+    if (state.captchaReceipt) bodyObj.ali_captcha_verify_param = state.captchaReceipt;
+    const r = await callEnvelope(`/userapi/overseasv1/${vendor}-oauth-url`, {
+      method: "POST", body: JSON.stringify(bodyObj), base: GLOBAL_HOST,
+    });
+    if (r.code !== 0 || !r.data) {
+      return { error: `获取授权页失败: ${r.msg ?? `code ${r.code}`}`, code: r.code };
+    }
+    const authorizeUrl = String(r.data.oauth_url ?? r.data.url ?? r.data.login_url ?? r.data.auth_url ?? r.data.verify_url ?? "");
+    if (!authorizeUrl) return { error: "上游未返回授权页地址" };
+    let handedOutState = "";
+    try { handedOutState = new URL(authorizeUrl).searchParams.get("state") ?? ""; } catch { /* 非法地址按缺 state 处理 */ }
+    if (!handedOutState) {
+      return { error: "上游授权页地址缺少 state 参数，已取消登录（回调校验必需）" };
+    }
+    state.expectedOauthState = handedOutState;
+    return { url: authorizeUrl };
+  };
+
   const server = http.createServer((req, res) => {
     const base = `http://127.0.0.1:${server.address()?.port ?? 0}`;
     let url;
@@ -3608,33 +3636,6 @@ async function startLocalOAuth(vendor, openFn) {
       return;
     }
 
-  // 用已收到的滑块回执调上游拿授权页地址；同时记下上游放进授权页的 state
-  // （回调必须原样带回，防 login CSRF）。供 /open-auth 与自动验证两条路复用。
-  const openAuth = async () => {
-    // ⚠️ redirect_uri 必须是官方 client 注册过的白名单形态：
-    // http://localhost:<port>/auth/callback-<vendor>（host=localhost、固定路径、
-    // 端口为官方 TokenServer 端口池之一），随机端口/自定路径会被
-    // {"detail":"Redirect URI not registered for this client"} 拒绝。
-    const redirectUri = `http://localhost:${fixedPort}/auth/callback-${vendor}`;
-    const bodyObj = { source_id: PRODUCT, device_id: deviceId, navigate_uri: redirectUri };
-    if (state.captchaReceipt) bodyObj.ali_captcha_verify_param = state.captchaReceipt;
-    const r = await callEnvelope(`/userapi/overseasv1/${vendor}-oauth-url`, {
-      method: "POST", body: JSON.stringify(bodyObj), base: GLOBAL_HOST,
-    });
-    if (r.code !== 0 || !r.data) {
-      return { error: `获取授权页失败: ${r.msg ?? `code ${r.code}`}`, code: r.code };
-    }
-    const authorizeUrl = String(r.data.oauth_url ?? r.data.url ?? r.data.login_url ?? r.data.auth_url ?? r.data.verify_url ?? "");
-    if (!authorizeUrl) return { error: "上游未返回授权页地址" };
-    let handedOutState = "";
-    try { handedOutState = new URL(authorizeUrl).searchParams.get("state") ?? ""; } catch { /* 非法地址按缺 state 处理 */ }
-    if (!handedOutState) {
-      return { error: "上游授权页地址缺少 state 参数，已取消登录（回调校验必需）" };
-    }
-    state.expectedOauthState = handedOutState;
-    return { url: authorizeUrl };
-  };
-
   if (url.pathname === "/open-auth" && req.method === "POST") {
       openAuth()
         .then((r) => send(200, "application/json", JSON.stringify(r)))
@@ -3666,11 +3667,8 @@ async function startLocalOAuth(vendor, openFn) {
 
     if (url.pathname === "/abort" && req.method === "POST") {
       readBody().then((j) => {
-        // 自动滑块用的隐藏页关闭时也会发 beacon；那时不是用户取消，忽略。
-        if (!state.ignorePageClose) {
-          state.error = String(j.reason ?? "用户取消");
-          notify();
-        }
+        state.error = String(j.reason ?? "用户取消");
+        notify();
         send(200, "application/json", JSON.stringify({ ok: true }));
       });
       return;
@@ -3725,17 +3723,16 @@ async function startLocalOAuth(vendor, openFn) {
     autoTried = true;
     const enabled = await captchaEnabledUpstream();
     if (!enabled) return null;
-    state.ignorePageClose = true;
     let minted;
     try {
-      minted = await mintGuideCaptcha({
+      const mint = typeof minter === "function" ? minter : mintGuideCaptcha;
+      minted = await mint({
         guideUrl,
-        timeoutMs: 60_000,
+        timeoutMs: 25_000,
         onLog: (line) => { try { process.stderr.write(`${redactText(line)}\n`); } catch {} },
       });
-    } finally {
-      // 隐藏页关闭后的 beacon 到达前先保持忽略，稍后再恢复手动取消语义
-      setTimeout(() => { state.ignorePageClose = false; }, 8_000).unref?.();
+    } catch (e) {
+      minted = { ok: false, reason: String(e?.message || e).slice(0, 160) };
     }
     if (!minted?.ok || !minted.receipt) return { failed: minted?.reason || "captcha_failed" };
     // 页面自己的回调也会 POST /captcha；以 state 里得到的回执为准，等它落定
@@ -3753,6 +3750,7 @@ async function startLocalOAuth(vendor, openFn) {
     if (auto?.url) {
       return {
         url: auto.url,
+        localUrl: guideUrl, // 本地回调监听器（手机端/清理用）
         instructions: "已完成安全验证，请在打开的页面登录授权，完成后自动返回 magpie。",
         method: "auto",
         async callback() {
@@ -3934,6 +3932,7 @@ document.getElementById("goBtn").addEventListener("click",async()=>{
 });
 window.addEventListener("beforeunload",()=>{
   if(leavingForAuthorization)return;
+  if(location.search.indexOf("auto=1")>=0)return;
   try{navigator.sendBeacon("/abort${q}",new Blob([JSON.stringify({reason:"页面关闭"})],{type:"application/json"}));}catch(_){}
 });
 boot().catch((e)=>msg("初始化失败："+e.message,"err"));

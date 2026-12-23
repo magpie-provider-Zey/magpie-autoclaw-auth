@@ -15,13 +15,16 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 export const GUIDE_CAPTCHA_DEFAULTS = {
-  timeoutMs: 60_000,
+  // Worst case stays short so a failed auto attempt falls back to the manual
+  // guide page quickly instead of holding the sign-in card.
+  timeoutMs: 25_000,
+  sliderWaitMs: 12_000,
   // Desktop UA matching the installed Edge; never leave HeadlessChrome in it.
   userAgent:
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0",
   sliderSettleMs: 300,
-  dragResultWaitMs: 6_000,
-  maxDrags: 3,
+  dragResultWaitMs: 4_000,
+  maxDrags: 2,
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -349,14 +352,17 @@ async function mintLocked(o, browserPath, guideUrl, log) {
       return steps.length
     }
 
-    const nav = await page.send("Page.navigate", { url: guideUrl })
+    // auto=1 tells the guide page this is the hidden auto run: its unload must not signal a user cancel.
+    const navUrl = guideUrl + (guideUrl.includes("?") ? "&" : "?") + "auto=1"
+    const nav = await page.send("Page.navigate", { url: navUrl })
     if (nav?.errorText) return { ok: false, reason: "navigate: " + nav.errorText }
 
     let drags = 0
     while (Date.now() < deadline - 500 && drags < o.maxDrags) {
       // Wait for the handle to show up (SDK load + 2.3s warmup happen in the page).
       let geom = null
-      while (Date.now() < deadline - 500) {
+      const sliderUntil = Math.min(deadline - 500, Date.now() + o.sliderWaitMs)
+      while (Date.now() < sliderUntil) {
         const r = await page.eval("window.__acCapturedReceipt || ''").catch(() => "")
         if (r) return { ok: true, receipt: String(r), drags }
         const g = await page.eval(FIND_SLIDER_JS).catch(() => null)
