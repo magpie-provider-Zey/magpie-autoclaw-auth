@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.2.47-local.20261224-r1 — 2026-12-24 模型 id 映射排查与旧目录事实归一
+
+- 排查全插件：内置表 5 个公开 id ↔ 上游 raw id 一一对上（`glm-auto`→`zai_auto`、`glm-auto-fast`→`zai_auto-fast`、`glm-5.3`→`zaicoding_glm-5.3`、`glm-5.4`→`zai_glm-5.4`、`glm-5.3-flash`→`zai_glm-5.3-flash`）；无静态不可用/已下线模型列表，只有 `overseasModels` 上一行「zai_glm-5-turbo / tdpsk_deepseek-* 已下线」的旧探测注释（模型从未进过内置表，不构成屏蔽），改为事实描述。上游 400/404/429 正文原样透传，不做改写。
+- 修复：`autoclaw-usage.json` 的 `catalog` 节点里改名前的旧格式事实（键 = raw id、无 `raw` 字段，2026-12-23 海外写入）此前未归一：`catalogFactsOf` 原样返回，导致 `rawOfRequested` 认不到只存在于实时目录的模型（`glm-5.3-flashx-legal` 查 raw 回自己）、`normalizeModelTable` 回退表 `api.id` 停在公开 id。新增 `normalizeCatalogFacts`（键归一为公开 id、从 `zai_`/`zaicoding_` 旧键补 `raw`），`catalogFactsOf` 与 `modelQuotaSyncFromDisk` 读盘时都过一遍。
+- 测试：新增旧格式目录事实归一用例（`catalogFactsOf` / `rawOfRequested` / `publicOfRequested` / `provider.models` 回退）；`node --test` 81/81；`node scripts/check.mjs` CHECK_OK；`check.mjs` marker 增 `normalizeCatalogFacts`。
+
+验证：3426 `/v1/models` 见 `autoclaw-cn/glm-5.4`、`autoclaw-cn/glm-5.3`、`autoclaw-cn/glm-5.3-flash`（`glm-5.3-flash` 是内置表没有、只在实时目录里的模型，公开 id 正确）；3426 实发 `autoclaw-cn/glm-5.3-flash`、`glm-5.4`、`zai_glm-5.4`（旧 raw 别名）均被宿主挡在积分不足 402（账号余额 0，未到上游），无法据此验证上游 id。
+
+未验证：海外 `autoclaw` 账号已停用（403 account_banned），本轮无法实发；上游对模型 id 的 200/429 响应未实测（离线 mock 与「宿主 402」已落盘）。
+
 ## 0.2.47-local.20261223-r4 — 2026-12-23 小改进批次
 
 - 验证码回执失败闭合：`/captcha` 空回执回 400 `{ok:false}`；引导页只在 `response.ok && body.ok===true` 置通过并解锁「继续授权」，失败/超时保持禁用并提示重试。

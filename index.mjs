@@ -669,7 +669,7 @@ function modelQuotaSyncFromDisk() {
     for (const [pid, entry] of Object.entries(disk.catalog ?? {})) {
       const at = Date.parse(entry?.at ?? "");
       const held = catalogFacts.get(pid);
-      if (Number.isFinite(at) && (!held || at > held.at)) catalogFacts.set(pid, { at, models: entry.models });
+      if (Number.isFinite(at) && (!held || at > held.at)) catalogFacts.set(pid, { at, models: normalizeCatalogFacts(entry.models) });
     }
     // 停用记录同理，按数字 at 取新：墓碑（until 0）也是更新的事实。
     st.banned ??= {};
@@ -1337,7 +1337,8 @@ function displayNameFor(entry, publicId, known) {
 
 /** 模型清单：键 = magpie 里显示的公开 id；id = 公开 id；api.id = 发上游的 routeModelId（raw）。 */
 function overseasModels(providerId = "autoclaw") {
-  // Live verified overseas catalog: zai_glm-5-turbo and tdpsk_deepseek-* are gone upstream (400 非法模型).
+  // 内置表只列在册 5 个模型；其余模型（含临时/实验模型）只信实时目录，不在
+  // 静态表里按旧探测结论屏蔽或补名（2026-12-24 海外号停用无法实发，未验证）。
   const url = hostOf(providerId);
   const row = (rawId, spec) => ({ id: publicIdOf(rawId), api: { id: rawId, url, npm: SDK_NPM }, ...spec });
   return {
@@ -1671,14 +1672,36 @@ function catalogFactsSave(providerId, models) {
   } catch { /* 落盘失败只影响展示新鲜度，不影响对话 */ }
 }
 
+/**
+ * 目录事实归一：新格式键 = 公开 id、raw = 上游 raw id。改名前的旧缓存（2026-12-23
+ * 海外首次落盘）键就是 raw id 且没有 raw 字段——不归一的话 rawOfRequested /
+ * publicOfRequested / normalizeModelTable 认不到这些模型，请求会把公开 id 当
+ * 上游模型名发出去（或回退表 api.id 停在公开 id）。
+ */
+function normalizeCatalogFacts(models) {
+  if (!models || typeof models !== "object") return models;
+  const out = {};
+  for (const [key, value] of Object.entries(models)) {
+    if (!value || typeof value !== "object") continue;
+    const publicId = publicIdOf(key);
+    const raw = typeof value.raw === "string" && value.raw
+      ? value.raw
+      : (/^(?:zai|zaicoding)_/.test(key) ? key : undefined);
+    const row = raw ? { ...value, raw } : { ...value };
+    if (!out[publicId] || (!out[publicId].raw && row.raw)) out[publicId] = row;
+  }
+  return out;
+}
+
 function catalogFactsOf(providerId, now = Date.now(), maxAgeMs = CATALOG_FACTS_TTL_MS) {
   const held = catalogFacts.get(providerId);
   if (held && now - held.at <= maxAgeMs) return held.models;
   const saved = usageStateLoad().catalog?.[providerId];
   const at = Date.parse(saved?.at ?? "");
   if (!saved?.models || !Number.isFinite(at) || now - at > maxAgeMs) return null;
-  catalogFacts.set(providerId, { at, models: saved.models });
-  return saved.models;
+  const models = normalizeCatalogFacts(saved.models);
+  catalogFacts.set(providerId, { at, models });
+  return models;
 }
 
 // ---------------------------------------------------------------------------

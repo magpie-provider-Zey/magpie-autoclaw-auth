@@ -310,3 +310,36 @@ test("provider.models 回退：宿主缓存表把 apiId 写成公开 id 时仍�
   assert.equal(out["glm-5.4"].apiId, "zai_glm-5.4")
   assert.equal(out["glm-5.4"].api.url, "https://autoglm-api.autoglm.ai")
 })
+
+test("目录事实旧格式（键=raw、无 raw 字段）归一后别名/回退仍映射回 raw", async (t) => {
+  const dir = freshState(t)
+  const { writeFileSync } = await import("node:fs")
+  const { join } = await import("node:path")
+  writeFileSync(join(dir, "autoclaw-usage.json"), JSON.stringify({
+    accts: {},
+    catalog: {
+      autoclaw: {
+        at: new Date().toISOString(),
+        models: {
+          "zai_glm-5.4": { name: "GLM-5.4" },
+          "zai_glm-5.3-flashx-legal": { name: "GLM-5.3-FlashX-Legal" },
+        },
+      },
+    },
+  }))
+  I.clearCatalogCache()
+  const facts = I.catalogFactsOf("autoclaw")
+  assert.ok(facts["glm-5.4"]?.raw === "zai_glm-5.4", "旧格式键归一为公开 id 并补 raw")
+  assert.equal(facts["zai_glm-5.4"], undefined)
+  assert.equal(I.rawOfRequested("autoclaw", "glm-5.3-flashx-legal"), "zai_glm-5.3-flashx-legal")
+  assert.equal(I.publicOfRequested("autoclaw", "zai_glm-5.3-flashx-legal"), "glm-5.3-flashx-legal")
+  assert.equal(I.rawOfRequested("autoclaw", "zai_glm-5.3-flashx-legal"), "zai_glm-5.3-flashx-legal")
+  const p = await AutoclawAuthPlugin({ client: dummyClient }, {})
+  const out = await p.provider.models({
+    id: "autoclaw",
+    models: {
+      "glm-5.3-flashx-legal": { id: "glm-5.3-flashx-legal", name: "GLM-5.3-FlashX-Legal", apiId: "glm-5.3-flashx-legal", api: { id: "glm-5.3-flashx-legal" } },
+    },
+  }, { auth: {} })
+  assert.equal(out["glm-5.3-flashx-legal"].api.id, "zai_glm-5.3-flashx-legal", "回退表 api.id 还原 raw")
+})

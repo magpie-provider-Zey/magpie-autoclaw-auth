@@ -156,7 +156,7 @@ for (const rel of ["docs/protocol.md", "README.md", "README.en.md", "AGENTS.md"]
 
 // markers in source
 const indexText = read("index.mjs")
-for (const marker of ["normalizeServedModelResponse", "createPacingGate", "createAccountCooldown", "mintGuideCaptcha", "CATALOG_ROWS_TTL_MS", "CONTEXT_NORMALIZED_LIMIT", "bannedNote", "bannedBlocked", "bannedClear", "account_banned", 'Symbol.for("magpie.fellBack")']) {
+for (const marker of ["normalizeServedModelResponse", "createPacingGate", "createAccountCooldown", "mintGuideCaptcha", "CATALOG_ROWS_TTL_MS", "CONTEXT_NORMALIZED_LIMIT", "bannedNote", "bannedBlocked", "bannedClear", "account_banned", 'Symbol.for("magpie.fellBack")', "normalizeCatalogFacts"]) {
   if (!indexText.includes(marker)) fail(`index.mjs 缺标记 ${marker}`)
 }
 

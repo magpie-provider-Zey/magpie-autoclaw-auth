@@ -36,7 +36,7 @@
 - 上下文：`contextWindow` 经 `normalizeContextLimit`（>= 1,000,000 → 1,000,000；< 1M 保留并写 K tag；<= 0/缺 不写 `limit`）。
 - `creditCostFactor` → 行 `rate`（0 或非数不写）。
 - 目录缓存：TTL 10 分钟，key = providerId + token 哈希前 16 位，上限 64 条；同 key 在途共享；成功写缓存，失败回退内置表不写缓存。
-- 目录事实（`autoclaw-usage.json` 的 `catalog` 节点）按公开 id 记账，并记 `raw` 原始 id 供别名查找。
+- 目录事实（`autoclaw-usage.json` 的 `catalog` 节点）按公开 id 记账，并记 `raw` 原始 id 供别名查找；读盘时经 `normalizeCatalogFacts` 归一，旧格式（键 = raw id、无 `raw` 字段）也能映射回 raw。
 
 ## 错误码
 
