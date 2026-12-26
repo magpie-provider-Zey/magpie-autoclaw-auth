@@ -91,10 +91,10 @@ magpie quota
 
 ## 额度与签到
 
-- **积分余额**：纯积分制，`v2/wallets` 优先、`v1/wallet-instances` 兜底；细分钱包附在余额行括号里。「本轮消耗」按本地余额峰值与本轮余额差值计算，任何上涨开新一轮。「积分何时作废」读 `points/expiring-instances`（1 分钟缓存），带 `runsOutAt`/`runsOut` 供路由先花快过期的。
+- **积分窗口**：WorkBuddy 卡片同款进度条（`used`/`amount`/`limit`/`unit: "积分"`，`quotaLeft` 下显示「余额 / 总量 积分 · 剩余%」）。纯积分制，`v2/wallets` 优先、`v1/wallet-instances` 兜底；细分钱包附在余额行括号里。上游没有「总额」字段，分母取本进程观察到的本轮峰值（余额任何上涨即新一轮，已用 = 峰值 − 余额），余额 0 时给 `used: 100` 沉底。「积分何时作废」读 `points/expiring-instances`（1 分钟缓存），带 `runsOutAt`/`runsOut` 供路由先花快过期的。
 - **按模型的免费额度**：上游只给「用尽」文案不给数值；只在真用尽时为被请求的模型出一行 `used: 100` 窗口（`models: [id]`），复核间隔 15 分钟起翻倍封顶 6 小时，一次 200 清账。
 - **每日签到**：原生签到钩子 `auth.checkin`（magpie Settings → Usage → Plugins 的 Daily check-in，默认关）。连签卡片（2.6 客户端）与任务接口两套都领；任务接口下线时不算失败。只有原生签到链路会调 `user-info` 领登录类活动奖励。
-- **活动积分行**：有活动流水时在额度窗口末尾追加一行（数据来源 `ledgers_std?wallet_scope=campaign`，10 分钟缓存）。
+- **活动积分窗口**：有活动流水时在额度窗口末尾追加一条进度条（`aside`，总量 = 窗口内累计入账，已用 = 已领 − 剩余，数据来源 `ledgers_std?wallet_scope=campaign`，10 分钟缓存）。
 
 ## 插件选项
 

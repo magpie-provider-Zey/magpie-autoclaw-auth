@@ -343,3 +343,81 @@ test("目录事实旧格式（键=raw、无 raw 字段）归一后别名/回退�
   }, { auth: {} })
   assert.equal(out["glm-5.3-flashx-legal"].api.id, "zai_glm-5.3-flashx-legal", "回退表 api.id 还原 raw")
 })
+
+test("usage 卡片：积分与活动积分是 WorkBuddy 同款进度条窗口（used/amount/limit/unit）", async (t) => {
+  freshState(t)
+  const auth = { type: "oauth", access: "AT-ui-1", refresh: "RT-ui-1", uid: "uid-ui-1" }
+  let total = 400
+  const future = Math.floor(Date.now() / 1000) + 3 * 86400
+  withFetch(t, async (url) => {
+    const u = String(url)
+    if (u.includes("/wallets")) {
+      return jsonResponse({ code: 0, data: { total_balance: total, wallets: [{ display_name: "奖励积分", balance: total, display: true }] } })
+    }
+    if (u.includes("autoclaw-task-list")) return new Response("", { status: 404 })
+    if (u.includes("/checkin/card")) {
+      return jsonResponse({ code: 0, data: { biz_date: "2026-12-27", claim_status: "claimed", claimed_amount: 200, card_visible: true, daily: { streak: { current_streak_days: 1 } } } })
+    }
+    if (u.includes("expiring-instances")) {
+      return jsonResponse({ code: 0, data: { instances: [{ wallet_id: "w1", balance: total, effective_at: future - 60, expires_at: future }], next_page_token: "" } })
+    }
+    if (u.includes("ledgers_std")) {
+      const e = (o) => ({
+        id: String(o.id), wallet_id: o.wallet, wallet_scope: "campaign", mutation_type: o.type, amount: o.amount,
+        wallet_expires_at: future, description: o.desc ?? "",
+        metadata: o.desc ? { description: o.desc, wallet_scope: "campaign" } : { wallet_scope: "campaign" },
+      })
+      return jsonResponse({ code: 0, data: { entries: [
+        e({ id: 1, wallet: "w2", type: "credit", amount: 3200, desc: "AutoClaw Weekly Perks +3200 credits" }),
+        e({ id: 2, wallet: "w2", type: "debit", amount: -2000 }),
+        e({ id: 3, wallet: "w2", type: "expire", amount: -720 }),
+      ], next_page_token: "" } })
+    }
+    return jsonResponse({ code: 0, data: {} })
+  })
+  const p = await AutoclawAuthPlugin({ client: dummyClient }, {})
+  await p.auth.usage(async () => auth, {}) // 第一次：记下本轮峰值 400
+  total = 150 // 花掉 250
+  const u = await p.auth.usage(async () => auth, {})
+
+  const credit = u.windows.find((w) => w.name === "积分")
+  assert.ok(credit, "应有「积分」进度条窗口")
+  assert.equal(credit.used, 62.5, "used = (400-150)/400")
+  assert.equal(credit.amount, 250)
+  assert.equal(credit.limit, 400)
+  assert.equal(credit.unit, "积分")
+  assert.equal(credit.aside, undefined, "积分窗口参与路由")
+  assert.equal(credit.runsOutAt, new Date(future * 1000).toISOString())
+  assert.equal(credit.runsOut, 150)
+  assert.equal(u.windows.some((w) => w.name === "积分余额" || w.name === "本轮消耗"), false, "旧的两条文字行不再出现")
+
+  const camp = u.windows.find((w) => w.name === "活动积分（AutoClaw Weekly Perks）")
+  assert.ok(camp, "活动积分行带活动名")
+  assert.equal(camp.used, 85, "已领 3200、剩 480 → 已用 85%")
+  assert.equal(camp.amount, 2720)
+  assert.equal(camp.limit, 3200)
+  assert.equal(camp.unit, "积分")
+  assert.equal(camp.aside, true, "活动积分只展示不参与路由")
+  assert.equal(camp.runsOutAt, new Date(future * 1000).toISOString())
+  assert.equal(camp.runsOut, 480)
+})
+
+test("usage 卡片：余额 0 时积分窗口给 used:100（已耗尽，沉底），不编 limit", async (t) => {
+  freshState(t)
+  const auth = { type: "oauth", access: "AT-ui-2", refresh: "RT-ui-2", uid: "uid-ui-2" }
+  withFetch(t, async (url) => {
+    const u = String(url)
+    if (u.includes("/wallets")) return jsonResponse({ code: 0, data: { total_balance: 0, wallets: [] } })
+    if (u.includes("autoclaw-task-list")) return new Response("", { status: 404 })
+    if (u.includes("/checkin/card")) return jsonResponse({ code: 0, data: { biz_date: "2026-12-27", claim_status: "unclaimed", card_visible: true, daily: { streak: { current_streak_days: 0 } } } })
+    return jsonResponse({ code: 0, data: {} })
+  })
+  const p = await AutoclawCnAuthPlugin({ client: dummyClient }, {})
+  const u = await p.auth.usage(async () => auth, {})
+  const credit = u.windows.find((w) => w.name === "积分")
+  assert.ok(credit)
+  assert.equal(credit.used, 100)
+  assert.equal(credit.amount, undefined)
+  assert.equal(credit.limit, undefined)
+  assert.ok(credit.display.includes("已耗尽"))
+})

@@ -90,10 +90,10 @@ magpie provider test autoclaw glm-auto
 
 ## Credits and check-in
 
-- **Credit balance** via `v2/wallets` (fallback `v1/wallet-instances`); sub-wallets are shown in parentheses. "Spent this round" is local peak minus current. `points/expiring-instances` (1-minute cache) supplies `runsOutAt`/`runsOut`.
+- **Credits window**: the same progress-bar shape WorkBuddy's card uses (`used`/`amount`/`limit`/`unit: "积分"`). Pure credits via `v2/wallets` (fallback `v1/wallet-instances`); sub-wallets are shown in parentheses. The upstream has no total, so the denominator is the local peak observed this round (any rise starts a new round; used = peak − current); a zero balance reports `used: 100` so the account sinks. `points/expiring-instances` (1-minute cache) supplies `runsOutAt`/`runsOut`.
 - **Per-model free quota**: only an exhausted model gets a `used: 100` window (`models: [id]`); recheck interval doubles from 15 min up to 6 h; one 200 clears it.
 - **Daily check-in**: native `auth.checkin` hook (magpie Settings → Usage → Plugins, off by default). Both the check-in card (2.6 client) and the task route are claimed; a retired task route is not a failure. Only the native hook calls `user-info` for sign-in campaign rewards.
-- **Campaign credits row**: appended to the quota windows when activity exists (`ledgers_std?wallet_scope=campaign`, 10-minute cache).
+- **Campaign credits window**: a progress bar appended to the quota windows when activity exists (`aside`; limit = total credited in the window, used = claimed − remaining; `ledgers_std?wallet_scope=campaign`, 10-minute cache).
 
 ## Options
 

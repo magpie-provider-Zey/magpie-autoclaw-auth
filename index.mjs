@@ -3668,32 +3668,32 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               }]
             : [];
 
-          // 本轮消耗窗口：用本地余额差值算（峰值 − 当前；任何上涨即新一轮）。
-          // 首日只有一次观察时不出这行。
+          // 积分窗口（WorkBuddy 同款进度条：used/amount/limit/unit）。上游没有「总额」
+          // 字段，分母用本进程观察到的本轮峰值（balanceObserve：余额任何上涨即新一轮，
+          // used = 峰值 − 当前）——和原来的「本轮消耗」同源，只是并成一条常驻的
+          // 「积分」行（旧版是文字钱包「积分余额」+ 仅在有消耗时出现的「本轮消耗」）。
+          // 卡片（quotaLeft）显示「当前 / 峰值 积分 · 剩余％」。
           // 键复用 signinAccountKey（#254）：显示名可以重复，没 uid 的旧账号按
           // refresh token 哈希，同名的两个账号不能共用一本账。
           const track = balanceObserve(signinAccountKey(providerId, auth), total);
-          // 预付余额窗口（magpie ≥ v0.1.1790，#3950）：balance 是「还剩多少」的
-          // 一等读数，路由按它认识账号、不发明百分比——池子大的排前、花光的
-          // 垫底；旧宿主不认识这个字段，账号维持原状（未知），无副作用。
-          const windows = [...signinWindow, { name: "积分余额", balance: total, unit: "积分" }];
-          if (track.used > 0) {
-            const pct = track.peak > 0 ? Math.min(100, Math.round((track.used / track.peak) * 1000) / 10) : 0;
-            windows.unshift({
-              name: "本轮消耗",
-              // aside：只展示，不参与路由。这个百分比是「自上次上涨以来花掉的比例」，
-              // 不是「池子还剩多少」——路由的池子比较交给上面的 balance 窗口。
-              aside: true,
-              // used/remaining 是 0–100 的百分比；amount/limit 是原始积分
-              used: pct,
-              remaining: Math.max(0, 100 - pct),
-              amount: Math.round(track.used),
-              limit: Math.round(track.peak),
-              display: `${fmtPoints(track.used)} / ${fmtPoints(track.peak)} 积分`
+          const peak = Math.max(track.peak, total);
+          const spent = Math.max(0, peak - total);
+          // 余额 0 按已耗尽报（HOOKS 第十一节：空号必须给 100，否则 used:0 会被当满额排前面）。
+          const creditPct = total > 0 && peak > 0
+            ? Math.min(100, Math.round((spent / peak) * 1000) / 10)
+            : 100;
+          const creditRow = {
+            name: "积分",
+            used: creditPct,
+            unit: "积分",
+            ...(peak > 0 ? { amount: Math.round(spent), limit: Math.round(peak) } : {}),
+            display: peak > 0
+              ? `${fmtPoints(spent)} / ${fmtPoints(peak)} 积分`
                 + (track.daySpent > 0 ? ` · 今日 -${fmtPoints(track.daySpent)}` : "")
-                + (track.dayGained > 0 ? ` · 今日 +${fmtPoints(track.dayGained)}` : ""),
-            });
-          }
+                + (track.dayGained > 0 ? ` · 今日 +${fmtPoints(track.dayGained)}` : "")
+              : "0 积分（已耗尽）",
+          };
+          const windows = [...signinWindow, creditRow];
 
           // 活动积分：流水按 wallet 实例对账（credit − debit − expire），
           // 精确可算。只读、失败静默省略——绝不抛错影响余额/签到行。
@@ -3706,26 +3706,44 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               campaignCached(key, () => fetchCampaignLedger(token, hosts)),
             ]);
             const camp = campaignBreakdown(entries);
-            // 积分到期作废：在余额窗口上标出何时丢多少（runsOutAt / runsOut），
-            // 路由会在那之前先花这个账号。不另开带 balance 的窗口——那会被
-            // 当成第二个资金池。丢的不会多于账户总余额。服务端的到期批次
+            // 积分到期作废：在「积分」窗口上标出何时丢多少（runsOutAt / runsOut），
+            // 路由会在那之前先花这个账号。丢的不会多于账户总余额。服务端的到期批次
             // （每个实例此刻还剩多少）为准；读不到才用活动流水算的。
             const lapse = expiringSoonest(pages) ?? camp;
             if (lapse?.lapseAt && lapse.lapsing > 0 && total > 0) {
-              const bal = windows.find((w) => w.name === "积分余额");
-              if (bal) Object.assign(bal, { runsOutAt: new Date(lapse.lapseAt).toISOString(), runsOut: Math.min(total, lapse.lapsing) });
+              Object.assign(creditRow, { runsOutAt: new Date(lapse.lapseAt).toISOString(), runsOut: Math.min(total, lapse.lapsing) });
             }
+            // 活动积分行：也画成进度条（同 WorkBuddy 的「额外积分」行）——总量取窗口内
+            // 累计入账（claimed），已用 = claimed − 剩余，剩多少就显示百分之几；
+            // aside 只展示不参与路由。没有入账记录（只有过期）时才退回纯文字行。
             if (camp && (camp.claimed > 0 || camp.expired > 0)) {
               const label = camp.labels.length === 1 ? `（${camp.labels[0].slice(0, 40)}）`
                 : camp.labels.length > 1 ? `（${camp.labels.length} 个活动）` : "";
               const text = [`剩 ${fmtPoints(camp.remaining)}${label}`, `已领 ${fmtPoints(camp.claimed)}`, `过期 ${fmtPoints(camp.expired)}`].join(" · ");
-              campaignRow = { name: "活动积分", used: 0, aside: true, display: `${text}（近期）` };
+              if (camp.claimed > 0) {
+                const left = Math.max(0, Math.min(camp.claimed, camp.remaining));
+                const usedAmt = Math.max(0, camp.claimed - left);
+                campaignRow = {
+                  name: `活动积分${label}`,
+                  used: Math.min(100, Math.round((usedAmt / camp.claimed) * 1000) / 10),
+                  amount: Math.round(usedAmt),
+                  limit: Math.round(camp.claimed),
+                  unit: "积分",
+                  aside: true,
+                  display: `${text}（近期）`,
+                  ...(camp.lapseAt > 0 && camp.lapsing > 0 && left > 0
+                    ? { runsOutAt: new Date(camp.lapseAt).toISOString(), runsOut: Math.min(left, camp.lapsing) }
+                    : {}),
+                };
+              } else {
+                campaignRow = { name: "活动积分", used: 0, aside: true, display: `${text}（近期）` };
+              }
             }
           } catch { /* 活动行是展示性质：读不到就省略 */ }
 
-          // 积分是纯余额，没有总量也没有已用量：只放在 balance 里。细分钱包
-          // 一并写进 balance。活动行放最后（text 行；绝不带 balance——
-          // magpie ≥ v0.1.1790 会把窗口的 balance 当资金池，重复计入路由）。
+          // 细分钱包名字写进顶层 balance 字符串（卡片副行）。窗口本身不带 balance
+          // 字段（「预付钱包」型与 used 占比互斥）；活动积分窗口标 aside，只展示
+          // 不参与路由。
           const parts = named.map((w) => `${w.name} ${Math.round(w.balance)}`);
           if (campaignRow) windows.push(campaignRow);
           // provider.models 是宿主给的当前模型清单：新模型（只在官方目录里、

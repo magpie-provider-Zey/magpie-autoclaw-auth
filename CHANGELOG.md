@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.2.47-local.20261227-r2 — 2026-12-27 额度窗口改成 WorkBuddy 同款进度条（国内 & 国际）
+
+- 卡片 UI：`auth.usage` 的窗口改成 WorkBuddy 卡片同款进度条（`used`/`amount`/`limit`/`unit: "积分"`，`quotaLeft` 下显示「当前 / 总量 积分 · 剩余%」）。
+  - `积分`：原「积分余额」文字窗口（`balance` 钱包型）+ 仅在有过消耗时才出现的「本轮消耗」行，合并成一条常驻进度条；分母用本进程观察到的本轮峰值（`balanceObserve`，余额任何上涨即新一轮），已用 = 峰值 − 当前；余额 0 报 `used: 100` 沉底；到期批次（`runsOutAt`/`runsOut`）挂在这条上。
+  - `活动积分`：原本纯文字 `display` 行改成 `aside` 进度条，总量 = 窗口内累计入账（`claimed`），已用 = `claimed − remaining`，带活动名（如「活动积分（每日签到奖励）」）与最早到期批次的 `runsOutAt`/`runsOut`；只有过期、没有入账时退回文字行。
+  - 路由口径随之从 `balance` 钱包型（#3950 按余额绝对值排序）变成 `used` 占比（按本轮已用比例排序）。
+- 测试：新增两条 contract 用例（两条窗口字段/百分比/到期；余额 0 → `used: 100`、不编 `limit`）；`node --test` 85/85；`node scripts/check.mjs` CHECK_OK。
+
 ## 0.2.47-local.20261227-r1 — 2026-12-27 修复连续签到卡片被误报「无响应」
 
 - 根因：2026-12-23 停用短路提交（40381f4）把 `checkinCall` 里正常响应的 `return { env, status: res.status };` 替换成了只处理 `banned` 的分支（`if (banned) return { env, status: res.status, banned };`），code 0 的正常信封没有 return，循环走完落进 `{ unreachable: true }`。从 2026-12-24 00:10 首次签到起每次都被判「连续签到卡片无响应」（`plugin-checkin.json`：12-24/25/26/27 均 failed，连签断在 12-23）；走同一 `checkinCall` 的 `readCheckinCard`（用量卡今日签到状态）与 `fetchExpiring`（到期批次）同样拿不到数据。
