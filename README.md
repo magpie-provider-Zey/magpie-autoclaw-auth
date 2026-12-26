@@ -11,7 +11,7 @@
 [![models](https://img.shields.io/badge/models-1M%20context-6ea8fe)](#模型目录)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
-<sub>私人仓库 · 仅限受邀成员使用 · 基于 <code>magpie-community/plugins</code> packages/autoclaw 0.2.47 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
+<sub>非官方 · 独立分支 · 基于 <code>magpie-community/plugins packages/autoclaw</code> 0.2.47 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
 
 </div>
 
