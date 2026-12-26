@@ -2666,6 +2666,7 @@ async function checkinCall(hosts, path, init) {
       // 停用原话出现在任何 HTTP 状态 / 业务码上（410004 等）：带出来给调用方记停用。
       const banned = bannedSaid(env);
       if (banned) return { env, status: res.status, banned };
+      return { env, status: res.status };
     } catch { /* 换下一个 host */ }
   }
   return { unreachable: true, ...(last ?? {}) };

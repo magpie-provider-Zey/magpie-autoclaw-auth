@@ -256,6 +256,39 @@ test("checkin：连签卡片回 410004 停用原话 → 记下并抛 kept 统一
   assert.ok(I.bannedBlocked(I.signinAccountKey("autoclaw", auth)))
 })
 
+test("checkinCard：正常 code 0 信封返回卡片结果，不再误报「连续签到卡片无响应」", async (t) => {
+  freshState(t)
+  const calls = withFetch(t, async (url) => {
+    if (String(url).includes("/checkin/card")) {
+      return jsonResponse({ code: 0, msg: "success", data: { biz_date: "2026-12-27", claim_status: "claimed", claimed_amount: 200, card_visible: true, daily: { streak: { current_streak_days: 3 } } } })
+    }
+    throw new Error("unexpected " + url)
+  })
+  const r = await I.checkinCard("AT-card-1", "autoclaw-cn", { accountKey: "autoclaw-cn|uid:uid-card-1", providerId: "autoclaw-cn" })
+  assert.equal(r.outcome, "done")
+  assert.equal(r.credit, 200)
+  assert.equal(r.streak, 3)
+  assert.equal(calls.length, 1)
+})
+
+test("checkinCard：未领卡片读到后领取成功 → claimed（卡片/领取两条路径都走正常信封）", async (t) => {
+  freshState(t)
+  const calls = withFetch(t, async (url) => {
+    if (String(url).includes("/checkin/card")) {
+      return jsonResponse({ code: 0, msg: "success", data: { biz_date: "2026-12-27", claim_status: "unclaimed", claimed_amount: 0, card_visible: true, daily: { streak: { current_streak_days: 0, projected_current_streak_days: 1 } } } })
+    }
+    if (String(url).includes("/checkin/claim")) {
+      return jsonResponse({ code: 0, msg: "success", data: { result: "success", claimed_amount: 200, streak: { current_streak_days: 1 }, items: [{ replayed: false }] } })
+    }
+    throw new Error("unexpected " + url)
+  })
+  const r = await I.checkinCard("AT-card-2", "autoclaw-cn", { accountKey: "autoclaw-cn|uid:uid-card-2", providerId: "autoclaw-cn" })
+  assert.equal(r.outcome, "claimed")
+  assert.equal(r.credit, 200)
+  assert.equal(r.streak, 1)
+  assert.equal(calls.length, 2)
+})
+
 test("catalogModels / provider.models：有停用记录时不发请求，回退表带停用原因标记", async (t) => {
   freshState(t)
   const calls = withFetch(t, async () => { throw new Error("should not fetch") })

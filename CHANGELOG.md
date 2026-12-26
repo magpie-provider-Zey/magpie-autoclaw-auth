@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.2.47-local.20261227-r1 — 2026-12-27 修复连续签到卡片被误报「无响应」
+
+- 根因：2026-12-23 停用短路提交（40381f4）把 `checkinCall` 里正常响应的 `return { env, status: res.status };` 替换成了只处理 `banned` 的分支（`if (banned) return { env, status: res.status, banned };`），code 0 的正常信封没有 return，循环走完落进 `{ unreachable: true }`。从 2026-12-24 00:10 首次签到起每次都被判「连续签到卡片无响应」（`plugin-checkin.json`：12-24/25/26/27 均 failed，连签断在 12-23）；走同一 `checkinCall` 的 `readCheckinCard`（用量卡今日签到状态）与 `fetchExpiring`（到期批次）同样拿不到数据。
+- 修复：`checkinCall` 补回 `return { env, status: res.status };`，`banned` 分支保留。
+- 测试：新增两条回归用例（卡片已领 → done；未领 → claim → claimed）；`node --test` 83/83；`node scripts/check.mjs` CHECK_OK。
+
 ## 0.2.47-local.20261224-r1 — 2026-12-24 模型 id 映射排查与旧目录事实归一
 
 - 排查全插件：内置表 5 个公开 id ↔ 上游 raw id 一一对上（`glm-auto`→`zai_auto`、`glm-auto-fast`→`zai_auto-fast`、`glm-5.3`→`zaicoding_glm-5.3`、`glm-5.4`→`zai_glm-5.4`、`glm-5.3-flash`→`zai_glm-5.3-flash`）；无静态不可用/已下线模型列表，只有 `overseasModels` 上一行「zai_glm-5-turbo / tdpsk_deepseek-* 已下线」的旧探测注释（模型从未进过内置表，不构成屏蔽），改为事实描述。上游 400/404/429 正文原样透传，不做改写。
